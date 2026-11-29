@@ -1,0 +1,16 @@
+DejaVu Fonts License Summary
+===========================
+Files bundled in this directory:
+- DejaVuSans.ttf
+- DejaVuSansMono.ttf
+- DejaVuSansMono-Bold.ttf
+
+These font files are part of the DejaVu fonts family, which extends the Bitstream Vera fonts
+with broad Unicode coverage including the Indian Rupee Sign (U+20B9, ₹).
+
+The DejaVu changes are in the Public Domain.
+The underlying Bitstream Vera Fonts copyright and license terms apply:
+Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved.
+Permission is hereby granted, free of charge, to any person obtaining a copy of the fonts
+accompanying this license and associated documentation files to reproduce and distribute
+the Font Software cleanly under the Bitstream Vera / DejaVu free redistribution terms.
