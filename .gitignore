@@ -1,0 +1,44 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment files & local secrets
+.env
+.env.*
+backend/.env
+backend/.env.*
+frontend/.env.local
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# Backups & database dumps
+backups/
+*.dump
+*.sql
+*.sql.gz
+*.bak
+
+# Redis persistence files
+dump.rdb
+*.rdb
+*.aof
+
+# Node / Next.js & build outputs
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# Logs & OS & temp QA artifacts
+*.log
+*.tmp
+tmp/
+.qa/
+.DS_Store
+Thumbs.db
