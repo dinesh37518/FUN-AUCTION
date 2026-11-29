@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     timeout_worker_enabled: bool = True
     timeout_worker_interval_seconds: float = 2.0
     redis_pubsub_enabled: bool = True
+    redis_socket_timeout_seconds: float = 2.0
+    redis_socket_connect_timeout_seconds: float = 1.5
     ws_max_connections_per_room: int = 100
     ws_max_connections_per_user: int = 5
     ws_rate_limit_messages: int = 30

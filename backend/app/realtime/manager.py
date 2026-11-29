@@ -79,6 +79,8 @@ class RealtimeRoomManager:
         handshake_buffer_max: int = 512,
         presence_ttl_seconds: int = 30,
         presence_heartbeat_seconds: float = 10.0,
+        redis_socket_timeout_seconds: float = 2.0,
+        redis_socket_connect_timeout_seconds: float = 1.5,
         instance_id: str | None = None,
     ) -> None:
         self.instance_id = instance_id or uuid.uuid4().hex[:12]
@@ -91,6 +93,8 @@ class RealtimeRoomManager:
         self.handshake_buffer_max = max(16, int(handshake_buffer_max))
         self.presence_ttl_seconds = max(1, int(presence_ttl_seconds))
         self.presence_heartbeat_seconds = max(0.25, float(presence_heartbeat_seconds))
+        self.redis_socket_timeout_seconds = max(0.2, float(redis_socket_timeout_seconds))
+        self.redis_socket_connect_timeout_seconds = max(0.2, float(redis_socket_connect_timeout_seconds))
 
         self._rooms: dict[str, dict[str, RoomConnection]] = {}
         self._connections: dict[str, RoomConnection] = {}
@@ -122,7 +126,12 @@ class RealtimeRoomManager:
         if not self.redis_pubsub_enabled or not self.redis_url:
             return
         if self._redis_async is None:
-            self._redis_async = aioredis.from_url(self.redis_url, decode_responses=True)
+            self._redis_async = aioredis.from_url(
+                self.redis_url,
+                decode_responses=True,
+                socket_timeout=self.redis_socket_timeout_seconds,
+                socket_connect_timeout=self.redis_socket_connect_timeout_seconds,
+            )
         if self._subscriber_task is None or self._subscriber_task.done():
             self._subscriber_task = asyncio.create_task(
                 self._pubsub_loop(),
@@ -319,12 +328,41 @@ class RealtimeRoomManager:
                     entry["member_role"] = "controller"
         return list(grouped.values())
 
+    def _get_or_create_sync_redis(self) -> redis.Redis | None:
+        if not self.redis_pubsub_enabled or not self.redis_url:
+            return None
+        if self._redis_sync is None:
+            self._redis_sync = redis.Redis.from_url(
+                self.redis_url,
+                decode_responses=True,
+                socket_timeout=self.redis_socket_timeout_seconds,
+                socket_connect_timeout=self.redis_socket_connect_timeout_seconds,
+            )
+        return self._redis_sync
+
+    def _reset_sync_redis(self) -> None:
+        if self._redis_sync is not None:
+            with suppress(Exception):
+                self._redis_sync.close()
+            self._redis_sync = None
+
     async def _get_or_create_async_redis(self) -> aioredis.Redis | None:
         if not self.redis_pubsub_enabled or not self.redis_url:
             return None
         if self._redis_async is None:
-            self._redis_async = aioredis.from_url(self.redis_url, decode_responses=True)
+            self._redis_async = aioredis.from_url(
+                self.redis_url,
+                decode_responses=True,
+                socket_timeout=self.redis_socket_timeout_seconds,
+                socket_connect_timeout=self.redis_socket_connect_timeout_seconds,
+            )
         return self._redis_async
+
+    async def _reset_async_redis(self) -> None:
+        if self._redis_async is not None:
+            with suppress(Exception):
+                await self._redis_async.aclose()
+            self._redis_async = None
 
     async def _sync_local_presence_to_redis(self, room_id: str) -> bool:
         client = await self._get_or_create_async_redis()
@@ -411,16 +449,17 @@ class RealtimeRoomManager:
         if not self.redis_pubsub_enabled or not self.redis_url:
             return self._aggregate_presence_records(local_records)
         try:
-            if self._redis_sync is None:
-                self._redis_sync = redis.Redis.from_url(self.redis_url, decode_responses=True)
+            sync_client = self._get_or_create_sync_redis()
+            if sync_client is None:
+                return self._aggregate_presence_records(local_records)
             idx_key = _presence_index_key(room_id)
-            inst_ids = sorted(self._redis_sync.smembers(idx_key))  # type: ignore[arg-type]
+            inst_ids = sorted(sync_client.smembers(idx_key))  # type: ignore[arg-type]
             merged: list[dict[str, Any]] = list(local_records)
             stale_iids: list[str] = []
             for iid in inst_ids:
                 if iid == self.instance_id:
                     continue
-                raw = self._redis_sync.get(_presence_inst_key(room_id, iid))
+                raw = sync_client.get(_presence_inst_key(room_id, iid))
                 if raw is None:
                     stale_iids.append(iid)
                     continue
@@ -431,9 +470,10 @@ class RealtimeRoomManager:
                 except json.JSONDecodeError:
                     stale_iids.append(iid)
             if stale_iids:
-                self._redis_sync.srem(idx_key, *stale_iids)
+                sync_client.srem(idx_key, *stale_iids)
             return self._aggregate_presence_records(merged)
         except Exception:
+            self._reset_sync_redis()
             return self._aggregate_presence_records(local_records)
 
     async def _presence_heartbeat_loop(self) -> None:
@@ -567,10 +607,12 @@ class RealtimeRoomManager:
         )
         try:
             client = await self._get_or_create_async_redis()
-            assert client is not None
+            if client is None:
+                return True
             await client.publish(channel, json.dumps(envelope))
             return True
         except Exception as exc:
+            await self._reset_async_redis()
             logger.warning("Redis publish failed on channel %s (%s); outbox retry scheduled", channel, exc)
             self._ever_missed_redis = True
             return False
@@ -606,11 +648,13 @@ class RealtimeRoomManager:
             else event_channel_for_room(rid)
         )
         try:
-            if self._redis_sync is None:
-                self._redis_sync = redis.Redis.from_url(self.redis_url, decode_responses=True)
-            self._redis_sync.publish(channel, json.dumps(envelope))
+            sync_client = self._get_or_create_sync_redis()
+            if sync_client is None:
+                return True
+            sync_client.publish(channel, json.dumps(envelope))
             return True
         except Exception as exc:
+            self._reset_sync_redis()
             logger.warning("Sync Redis publish failed on %s (%s); outbox remains PENDING", channel, exc)
             self._ever_missed_redis = True
             return False
@@ -628,10 +672,14 @@ class RealtimeRoomManager:
         assert self._redis_async is not None
         assert self._stop_event is not None
         backoff = 0.25
+        poll_timeout = min(0.5, max(0.1, self.redis_socket_timeout_seconds * 0.4))
         while not self._stop_event.is_set():
             pubsub = None
             try:
-                pubsub = self._redis_async.pubsub(ignore_subscribe_messages=True)
+                client = await self._get_or_create_async_redis()
+                if client is None:
+                    break
+                pubsub = client.pubsub(ignore_subscribe_messages=True)
                 await pubsub.psubscribe("auction:room:*:events", "auction:room:*:presence")
                 was_reconnecting = self._had_redis_connection or self._ever_missed_redis
                 self._redis_connected = True
@@ -657,10 +705,10 @@ class RealtimeRoomManager:
 
                 last_ping_at = time.monotonic()
                 while not self._stop_event.is_set():
-                    message = await pubsub.get_message(timeout=0.5)
+                    message = await pubsub.get_message(timeout=poll_timeout)
                     if message is None:
                         if (time.monotonic() - last_ping_at) >= 15.0:
-                            await self._redis_async.ping()
+                            await client.ping()
                             last_ping_at = time.monotonic()
                         await asyncio.sleep(0.02)
                         continue
@@ -682,6 +730,7 @@ class RealtimeRoomManager:
             except Exception as exc:
                 self._redis_connected = False
                 self._ever_missed_redis = True
+                await self._reset_async_redis()
                 logger.warning("Redis Pub/Sub listener error (%s); retrying in %.2fs", exc, backoff)
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
@@ -712,6 +761,8 @@ def get_realtime_manager() -> RealtimeRoomManager:
             handshake_buffer_max=settings.ws_handshake_buffer_max,
             presence_ttl_seconds=settings.presence_ttl_seconds,
             presence_heartbeat_seconds=settings.presence_heartbeat_seconds,
+            redis_socket_timeout_seconds=settings.redis_socket_timeout_seconds,
+            redis_socket_connect_timeout_seconds=settings.redis_socket_connect_timeout_seconds,
         )
     return _realtime_manager
 
