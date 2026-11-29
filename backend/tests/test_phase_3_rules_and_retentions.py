@@ -9,9 +9,11 @@ from sqlalchemy.orm import Session
 from app.db.seed import seed_initial_data
 from app.ingestion import DataSourceInput, HistoricalIngestionService
 from app.models import AuctionPlayerEntry, FranchisePurseLedger, Player, RuleProfile, Season
-from tests.conftest import build_alembic_config, jwt_headers
+from tests.conftest import build_alembic_config, make_test_jwt
 
-AUTH_CTRL = jwt_headers("host-controller")
+AUTH_CTRL = {
+    "Authorization": f"Bearer {make_test_jwt('host-controller', extra_claims={'app_metadata': {'role': 'controller'}} )}"
+}
 
 
 def test_rule_presets_and_2027_provisional_guardrails(

@@ -228,3 +228,24 @@ def get_optional_user(
     if is_dev_env and settings.dev_allow_header_auth and x_dev_actor_id and x_dev_actor_id.strip():
         return AuthenticatedUser(user_id=x_dev_actor_id.strip(), auth_method="dev_header")
     return None
+
+
+def is_rules_admin_or_controller(user: AuthenticatedUser, settings: Settings) -> bool:
+    """Verify server-signed controller/admin JWT role claim or configured RULES_ADMIN_USER_IDS."""
+    if user.app_role in {"admin", "controller", "service_role"}:
+        return True
+    allowed_admins = {uid.strip() for uid in settings.rules_admin_user_ids if uid.strip()}
+    return user.user_id.strip() in allowed_admins
+
+
+def require_rules_admin_or_controller(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> AuthenticatedUser:
+    """FastAPI dependency restricting global rule profile publication to admins/controllers."""
+    if not is_rules_admin_or_controller(current_user, settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only authorized admins or controllers may create or publish simulation rule profiles.",
+        )
+    return current_user

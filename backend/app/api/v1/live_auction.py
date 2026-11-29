@@ -51,7 +51,7 @@ from app.services import (
     open_auction_lot,
     place_bid,
     process_lot_timeout,
-    reconcile_franchise_purse,
+    reconcile_room_franchises_purses,
     recover_auction_lot,
     resolve_room_bid_increment_config,
     transition_room_state,
@@ -509,11 +509,12 @@ def get_room_franchises_summary_endpoint(
         if sl.winning_franchise_id:
             lots_by_franchise.setdefault(sl.winning_franchise_id, []).append(_serialize_lot(sl))
 
+    reconciled_by_state = reconcile_room_franchises_purses(db, room_id=room.id)
     summaries: list[FranchisePurseSquadSummaryRead] = []
     all_ok = True
     for st in sorted(states, key=lambda item: item.franchise.code):
-        rem, ledger_sum, reconciled = reconcile_franchise_purse(
-            db, room_id=room.id, franchise_code=st.franchise.code
+        rem, ledger_sum, reconciled = reconciled_by_state.get(
+            st.id, (st.remaining_purse_inr, 0, False)
         )
         if not reconciled:
             all_ok = False
@@ -706,11 +707,12 @@ def _build_franchises_summary(
         if sl.winning_franchise_id:
             lots_by_franchise.setdefault(sl.winning_franchise_id, []).append(_serialize_lot(sl))
 
+    reconciled_by_state = reconcile_room_franchises_purses(db, room_id=room.id)
     summaries: list[FranchisePurseSquadSummaryRead] = []
     all_ok = True
     for st in sorted(states, key=lambda item: item.franchise.code):
-        rem, ledger_sum, reconciled = reconcile_franchise_purse(
-            db, room_id=room.id, franchise_code=st.franchise.code
+        rem, ledger_sum, reconciled = reconciled_by_state.get(
+            st.id, (st.remaining_purse_inr, 0, False)
         )
         if not reconciled:
             all_ok = False

@@ -3,6 +3,8 @@ from app.auth.security import (
     get_current_user,
     get_optional_user,
     is_jwt_verifier_configured,
+    is_rules_admin_or_controller,
+    require_rules_admin_or_controller,
     verify_supabase_jwt,
 )
 
@@ -11,5 +13,7 @@ __all__ = [
     "get_current_user",
     "get_optional_user",
     "is_jwt_verifier_configured",
+    "is_rules_admin_or_controller",
+    "require_rules_admin_or_controller",
     "verify_supabase_jwt",
 ]

@@ -4,7 +4,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy import exists, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
-from app.auth import AuthenticatedUser, get_current_user, get_optional_user
+from app.auth import (
+    AuthenticatedUser,
+    get_current_user,
+    get_optional_user,
+    require_rules_admin_or_controller,
+)
 from app.db.session import get_db
 from app.models import (
     AuctionMode,
@@ -115,7 +120,7 @@ def list_rule_profiles(
 @router.post("/rules", response_model=RuleProfileRead, status_code=status.HTTP_201_CREATED)
 def create_rule_profile(
     payload: RuleProfileCreate,
-    _current_user: AuthenticatedUser = Depends(get_current_user),
+    _current_user: AuthenticatedUser = Depends(require_rules_admin_or_controller),
     db: Session = Depends(get_db),
 ) -> RuleProfileRead:
     try:

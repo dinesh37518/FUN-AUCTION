@@ -838,6 +838,34 @@ def reconcile_franchise_purse(
     return f_state.remaining_purse_inr, ledger_total, f_state.remaining_purse_inr == ledger_total
 
 
+def reconcile_room_franchises_purses(
+    db: Session,
+    *,
+    room_id: uuid.UUID,
+) -> dict[uuid.UUID, tuple[int, int, bool]]:
+    """Batch-reconcile all franchises in a room against SUM(franchise_purse_ledger.amount_inr)."""
+    rows = db.execute(
+        select(
+            SimulationFranchiseState.id,
+            SimulationFranchiseState.remaining_purse_inr,
+            func.coalesce(func.sum(FranchisePurseLedger.amount_inr), 0),
+        )
+        .outerjoin(
+            FranchisePurseLedger,
+            FranchisePurseLedger.franchise_state_id == SimulationFranchiseState.id,
+        )
+        .where(SimulationFranchiseState.room_config_id == room_id)
+        .group_by(
+            SimulationFranchiseState.id,
+            SimulationFranchiseState.remaining_purse_inr,
+        )
+    ).all()
+    return {
+        fs_id: (int(rem), int(ledger_sum or 0), int(rem) == int(ledger_sum or 0))
+        for fs_id, rem, ledger_sum in rows
+    }
+
+
 def validate_player_auction_eligibility(
     db: Session,
     *,
