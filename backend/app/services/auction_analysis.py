@@ -917,6 +917,7 @@ def execute_analysis_run(
     *,
     settings: Settings | None = None,
     generator_fn: Callable[..., str] | None = None,
+    session_factory: Callable[[], Session] | None = None,
 ) -> AuctionAnalysisRun:
     """Execute deterministic scoring (Stage 1) and Gemini AI enrichment (Stage 2) idempotently."""
     cfg = settings or get_settings()
@@ -935,6 +936,7 @@ def execute_analysis_run(
         db.commit()
         return run
 
+    room_config_id_val = room.id
     mode_code = room.mode.code
     mode_display_name = room.mode.display_name
     rule_summary = {
@@ -956,7 +958,7 @@ def execute_analysis_run(
             db.scalars(
                 select(AuctionFranchiseAnalysis)
                 .options(joinedload(AuctionFranchiseAnalysis.franchise))
-                .where(AuctionFranchiseAnalysis.analysis_run_id == run.id)
+                .where(AuctionFranchiseAnalysis.analysis_run_id == run_id)
             )
             .unique()
             .all()
@@ -1011,7 +1013,7 @@ def execute_analysis_run(
                 fs = r["franchise_state"]
                 db.add(
                     AuctionFranchiseAnalysis(
-                        analysis_run_id=run.id,
+                        analysis_run_id=run_id,
                         room_config_id=room.id,
                         franchise_state_id=fs.id,
                         franchise_id=fs.franchise_id,
@@ -1048,12 +1050,12 @@ def execute_analysis_run(
             publish_committed_room_events([failed_ev])
         raise
 
-    # Stage 2: Gemini qualitative narrative per franchise (never alters score or rank!)
+    # Stage 2: Extract immutable prompts in memory, then release DB connections during Gemini HTTP calls.
     franchise_rows = (
         db.scalars(
             select(AuctionFranchiseAnalysis)
             .options(joinedload(AuctionFranchiseAnalysis.franchise))
-            .where(AuctionFranchiseAnalysis.analysis_run_id == run.id)
+            .where(AuctionFranchiseAnalysis.analysis_run_id == run_id)
             .order_by(AuctionFranchiseAnalysis.final_rank.asc(), AuctionFranchiseAnalysis.deterministic_score.desc())
         )
         .unique()
@@ -1071,10 +1073,10 @@ def execute_analysis_run(
         for row in franchise_rows
     ]
 
+    pending_ai_items: list[tuple[uuid.UUID, dict[str, Any]]] = []
     for row in franchise_rows:
         if row.ai_status == "COMPLETED" and row.ai_analysis_json is not None:
             continue
-
         snap = row.scoring_inputs_snapshot
         prompt_payload = build_sanitized_gemini_prompt_payload(
             mode_code=mode_code,
@@ -1097,48 +1099,91 @@ def execute_analysis_run(
             roster_summary=list(snap.get("roster") or []),
             peer_leaderboard=peer_standings,
         )
+        pending_ai_items.append((row.id, prompt_payload))
+
+    # Release connection to pool BEFORE making any external Gemini network requests.
+    db.commit()
+    db.close()
+
+    def _with_short_session(fn: Callable[[Session], Any]) -> Any:
+        if session_factory is not None:
+            with session_factory() as short_db:
+                return fn(short_db)
+        try:
+            return fn(db)
+        finally:
+            db.close()
+
+    for analysis_row_id, prompt_payload in pending_ai_items:
         ai_res = generate_franchise_gemini_analysis(
             prompt_payload,
             settings=cfg,
             generator_fn=generator_fn,
         )
-        row.ai_status = ai_res.status
-        row.ai_model = ai_res.model
-        row.ai_error = ai_res.error
-        row.ai_analysis_json = ai_res.payload.model_dump() if ai_res.payload is not None else None
-        db.commit()
 
-    ai_statuses = {row.ai_status for row in franchise_rows}
-    if ai_statuses == {"COMPLETED"}:
-        ai_overall = "COMPLETED"
-    elif "COMPLETED" in ai_statuses:
-        ai_overall = "PARTIAL"
-    elif ai_statuses == {"UNAVAILABLE"}:
-        ai_overall = "UNAVAILABLE"
-    else:
-        ai_overall = "FAILED"
+        def _persist_row_ai(wdb: Session) -> None:
+            target = wdb.scalar(
+                select(AuctionFranchiseAnalysis).where(
+                    AuctionFranchiseAnalysis.id == analysis_row_id
+                )
+            )
+            if target is None:
+                return
+            target.ai_status = ai_res.status
+            target.ai_model = ai_res.model
+            target.ai_error = ai_res.error
+            target.ai_analysis_json = (
+                ai_res.payload.model_dump() if ai_res.payload is not None else None
+            )
+            wdb.commit()
 
-    run_final = db.scalar(select(AuctionAnalysisRun).where(AuctionAnalysisRun.id == run.id))
-    assert run_final is not None
-    run_final.status = "COMPLETED"
-    run_final.ai_overall_status = ai_overall
-    run_final.completed_at = datetime.now(timezone.utc)
-    completed_ev = append_room_event(
-        db,
-        room_id=run_final.room_config_id,
-        event_type="AUCTION_ANALYSIS_COMPLETED",
-        from_state="COMPLETED",
-        to_state="COMPLETED",
-        actor_id="system",
-        actor_role="system",
-        reason=f"Completed auction analysis v{run_final.analysis_version} (AI status: {ai_overall}).",
-        metadata_json={
-            "analysis_run_id": str(run_final.id),
-            "analysis_version": run_final.analysis_version,
-            "ai_overall_status": ai_overall,
-        },
-    )
-    db.commit()
+        _with_short_session(_persist_row_ai)
+
+    def _finalize_run(wdb: Session) -> tuple[AuctionAnalysisRun, SimulationRoomEvent]:
+        statuses = set(
+            wdb.scalars(
+                select(AuctionFranchiseAnalysis.ai_status).where(
+                    AuctionFranchiseAnalysis.analysis_run_id == run_id
+                )
+            ).all()
+        )
+        if statuses == {"COMPLETED"}:
+            ai_overall = "COMPLETED"
+        elif "COMPLETED" in statuses:
+            ai_overall = "PARTIAL"
+        elif statuses == {"UNAVAILABLE"}:
+            ai_overall = "UNAVAILABLE"
+        else:
+            ai_overall = "FAILED"
+
+        run_final = wdb.scalar(
+            select(AuctionAnalysisRun).where(AuctionAnalysisRun.id == run_id)
+        )
+        assert run_final is not None
+        run_final.status = "COMPLETED"
+        run_final.ai_overall_status = ai_overall
+        run_final.completed_at = datetime.now(timezone.utc)
+        completed_ev = append_room_event(
+            wdb,
+            room_id=room_config_id_val,
+            event_type="AUCTION_ANALYSIS_COMPLETED",
+            from_state="COMPLETED",
+            to_state="COMPLETED",
+            actor_id="system",
+            actor_role="system",
+            reason=f"Completed auction analysis v{run_final.analysis_version} (AI status: {ai_overall}).",
+            metadata_json={
+                "analysis_run_id": str(run_final.id),
+                "analysis_version": run_final.analysis_version,
+                "ai_overall_status": ai_overall,
+            },
+        )
+        wdb.commit()
+        wdb.expunge(completed_ev)
+        wdb.expunge(run_final)
+        return run_final, completed_ev
+
+    run_final, completed_ev = _with_short_session(_finalize_run)
     publish_committed_room_events([completed_ev])
     return run_final
 
@@ -1149,6 +1194,7 @@ def process_pending_analysis_runs(
     settings: Settings | None = None,
     generator_fn: Callable[..., str] | None = None,
     stale_processing_seconds: int = 180,
+    session_factory: Callable[[], Session] | None = None,
 ) -> list[uuid.UUID]:
     """Claim pending analysis runs via FOR UPDATE SKIP LOCKED and execute them safely."""
     now = datetime.now(timezone.utc)
@@ -1175,13 +1221,21 @@ def process_pending_analysis_runs(
         )
         if next_run is None:
             db.rollback()
+            db.close()
             break
         run_id = next_run.id
         next_run.status = "PROCESSING"
         next_run.started_at = next_run.started_at or now
         db.commit()
+        db.close()
 
-        execute_analysis_run(db, run_id, settings=settings, generator_fn=generator_fn)
+        execute_analysis_run(
+            db,
+            run_id,
+            settings=settings,
+            generator_fn=generator_fn,
+            session_factory=session_factory,
+        )
         processed_ids.append(run_id)
     return processed_ids
 

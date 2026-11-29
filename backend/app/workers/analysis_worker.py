@@ -46,7 +46,7 @@ class AuctionAnalysisWorker:
     def run_once(self) -> int:
         session_factory = get_outbox_session_factory()
         with session_factory() as db:
-            processed = process_pending_analysis_runs(db)
+            processed = process_pending_analysis_runs(db, session_factory=session_factory)
             return len(processed)
 
     async def _run_loop(self) -> None:
