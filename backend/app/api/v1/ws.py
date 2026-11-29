@@ -279,7 +279,7 @@ async def simulation_room_websocket(
         await websocket.close(code=4401, reason="Authentication failed.")
         return
 
-    manager = get_realtime_manager()
+    manager = getattr(websocket.app.state, "realtime_manager", None) or get_realtime_manager()
     try:
         member_role, resolved_franchise = await asyncio.to_thread(
             _authorize_and_identity_sync,

@@ -13,6 +13,7 @@ from app.auth.security import (
 )
 from app.config import Settings, get_settings
 from app.realtime import (
+    RealtimeRoomManager,
     classify_http_rate_bucket,
     get_http_rate_limiter,
     get_realtime_manager,
@@ -70,7 +71,16 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         settings_provider = _app.dependency_overrides.get(get_settings, lambda: base_cfg)
         cfg = settings_provider()
         validate_production_security_settings(cfg)
-        manager = get_realtime_manager()
+        if custom_settings is not None:
+            manager = RealtimeRoomManager(
+                redis_url=cfg.redis_url,
+                redis_pubsub_enabled=cfg.redis_pubsub_enabled,
+                redis_socket_timeout_seconds=cfg.redis_socket_timeout_seconds,
+                redis_socket_connect_timeout_seconds=cfg.redis_socket_connect_timeout_seconds,
+            )
+            _app.state.realtime_manager = manager
+        else:
+            manager = get_realtime_manager()
         await manager.start(asyncio.get_running_loop())
         if cfg.outbox_worker_enabled:
             outbox_worker = create_outbox_worker_from_settings()
@@ -174,4 +184,4 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     return application
 
 
-app = create_app(settings)
+app = create_app()

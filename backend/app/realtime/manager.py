@@ -147,12 +147,14 @@ class RealtimeRoomManager:
         """Stop background tasks and close Redis connections."""
         if self._stop_event is not None:
             self._stop_event.set()
+        current_loop = asyncio.get_running_loop()
         for task_attr in ("_subscriber_task", "_heartbeat_task"):
             task = getattr(self, task_attr)
             if task is not None:
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
+                if task.get_loop() is current_loop:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
                 setattr(self, task_attr, None)
 
         if remove_presence and self._redis_async is not None and self.redis_pubsub_enabled:

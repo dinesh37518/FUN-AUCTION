@@ -950,7 +950,7 @@ def execute_analysis_run(
     if run.status == "PENDING":
         run.status = "PROCESSING"
         run.started_at = run.started_at or datetime.now(timezone.utc)
-        db.commit()
+        db.flush()
 
     # Stage 1: Durable deterministic scoring & ranking (never skipped even if AI fails)
     try:
