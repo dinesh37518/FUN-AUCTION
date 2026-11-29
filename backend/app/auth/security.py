@@ -16,11 +16,29 @@ class AuthenticatedUser:
     email: str | None = None
     auth_method: str = "supabase_jwt"
     token_exp: float | None = None
+    app_role: str | None = None
 
 
 @lru_cache(maxsize=4)
 def _get_jwks_client(jwks_url: str) -> PyJWKClient:
-    return PyJWKClient(jwks_url)
+    return PyJWKClient(jwks_url, timeout=5.0)
+
+
+def is_production_like(settings: Settings) -> bool:
+    return settings.environment.strip().lower() in {"production", "prod", "staging"}
+
+
+def validate_production_security_settings(settings: Settings) -> None:
+    """Fail startup if critical production/staging authentication or CORS settings are unsafe."""
+    if not is_production_like(settings):
+        return
+    if settings.dev_allow_header_auth:
+        raise RuntimeError("DEV_ALLOW_HEADER_AUTH cannot be enabled in production/staging environments.")
+    if not is_jwt_verifier_configured(settings):
+        raise RuntimeError("Supabase JWT authentication verifier must be configured in production/staging.")
+    origins = [o.strip() for o in settings.cors_origins if o.strip()]
+    if not origins or "*" in origins:
+        raise RuntimeError("CORS_ORIGINS must specify explicit non-wildcard origins in production/staging.")
 
 
 def _resolve_jwks_url(settings: Settings) -> str | None:
@@ -123,7 +141,7 @@ def verify_supabase_jwt(token: str, settings: Settings) -> AuthenticatedUser:
     except jwt.PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid authentication token: {exc}",
+            detail="Invalid authentication token.",
         ) from exc
 
     subject = str(claims.get("sub") or "").strip()
@@ -135,11 +153,19 @@ def verify_supabase_jwt(token: str, settings: Settings) -> AuthenticatedUser:
     email_raw = claims.get("email")
     exp_raw = claims.get("exp")
     token_exp = float(exp_raw) if isinstance(exp_raw, (int, float)) else None
+    app_role: str | None = None
+    app_meta = claims.get("app_metadata")
+    if isinstance(app_meta, dict) and app_meta.get("role"):
+        app_role = str(app_meta["role"]).strip().lower()
+    elif str(claims.get("role") or "").strip().lower() == "service_role":
+        app_role = "service_role"
+
     return AuthenticatedUser(
         user_id=subject,
         email=str(email_raw) if email_raw else None,
         auth_method="supabase_jwt",
         token_exp=token_exp,
+        app_role=app_role,
     )
 
 

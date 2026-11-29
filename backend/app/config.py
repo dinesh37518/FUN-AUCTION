@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     ws_rate_limit_window_seconds: int = 10
     ws_acl_recheck_seconds: float = 15.0
     ws_handshake_buffer_max: int = 512
+    ws_require_origin: bool = False
+    http_rate_limit_enabled: bool = True
+    http_rate_limit_window_seconds: int = 60
+    http_rate_limit_read_max: int = 600
+    http_rate_limit_bid_max: int = 240
+    http_rate_limit_write_max: int = 60
+    rules_admin_user_ids: Annotated[list[str], NoDecode] = Field(default_factory=list)
     presence_ttl_seconds: int = 30
     presence_heartbeat_seconds: float = 10.0
     outbox_worker_enabled: bool = True
@@ -61,12 +68,14 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("cors_origins", mode="before")
+    @field_validator("cors_origins", "rules_admin_user_ids", mode="before")
     @classmethod
-    def parse_cors_origins(cls, value: object) -> list[str]:
-        """Accept either a JSON list or a comma-separated string of origins."""
+    def parse_string_list(cls, value: object) -> list[str]:
+        """Accept either a JSON list or a comma-separated string of entries."""
+        if value is None:
+            return []
         if isinstance(value, list):
-            return [str(origin).strip() for origin in value if str(origin).strip()]
+            return [str(item).strip() for item in value if str(item).strip()]
         if isinstance(value, str):
             raw = value.strip()
             if not raw:
@@ -74,9 +83,9 @@ class Settings(BaseSettings):
             if raw.startswith("["):
                 parsed = json.loads(raw)
                 if isinstance(parsed, list):
-                    return [str(origin).strip() for origin in parsed if str(origin).strip()]
-            return [origin.strip() for origin in raw.split(",") if origin.strip()]
-        raise ValueError("CORS_ORIGINS must be a list or comma-separated string")
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+            return [item.strip() for item in raw.split(",") if item.strip()]
+        raise ValueError("Setting must be a list or comma-separated string")
 
 
 @lru_cache

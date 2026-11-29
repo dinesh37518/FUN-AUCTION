@@ -18,15 +18,25 @@ from app.realtime.publisher import (
     publish_committed_room_events,
     set_outbox_session_factory,
 )
+from app.realtime.rate_limit import (
+    HttpRateLimiter,
+    RateLimitDecision,
+    classify_http_rate_bucket,
+    get_http_rate_limiter,
+)
 
 __all__ = [
+    "HttpRateLimiter",
+    "RateLimitDecision",
     "RealtimeRoomManager",
     "RoomConnection",
     "append_room_event",
     "build_envelope_from_room_event",
     "build_realtime_envelope",
+    "classify_http_rate_bucket",
     "drain_outbox_batch",
     "event_channel_for_room",
+    "get_http_rate_limiter",
     "get_outbox_session_factory",
     "get_realtime_manager",
     "presence_channel_for_room",

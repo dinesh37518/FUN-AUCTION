@@ -248,6 +248,18 @@ def _ws_place_bid_sync(
         )
 
 
+def _is_ws_origin_allowed(websocket: WebSocket, settings: Settings) -> bool:
+    """Validate browser Origin header against CORS_ORIGINS to block CSWSH upgrades."""
+    origin_hdr = websocket.headers.get("origin")
+    if not origin_hdr or not origin_hdr.strip():
+        return not settings.ws_require_origin
+    norm_origin = origin_hdr.strip().rstrip("/").lower()
+    allowed = {o.strip().rstrip("/").lower() for o in settings.cors_origins if o.strip()}
+    if "*" in allowed:
+        return True
+    return norm_origin in allowed
+
+
 @router.websocket("/ws/simulation-rooms/{room_id}")
 async def simulation_room_websocket(
     websocket: WebSocket,
@@ -256,8 +268,12 @@ async def simulation_room_websocket(
     last_sequence: int | None = Query(default=None, ge=0),
     franchise_code: str | None = Query(default=None),
 ) -> None:
-    """Race-free buffered room WebSocket with distributed Redis presence and <=15s ACL revalidation."""
+    """Race-free buffered room WebSocket with Origin validation, Redis presence, and <=15s ACL check."""
     settings = _resolve_ws_settings(websocket)
+    if not _is_ws_origin_allowed(websocket, settings):
+        await websocket.close(code=4403, reason="WebSocket origin not allowed.")
+        return
+
     current_user, accepted_subprotocol = _extract_ws_credentials(websocket, token, settings)
     if current_user is None:
         await websocket.close(code=4401, reason="Authentication failed.")
