@@ -1,5 +1,6 @@
 from app.services.auction_analysis import (
     DEFAULT_SCORING_PROFILE_NAME,
+    DEFAULT_SCORING_PROFILE_V2_NAME,
     DEFAULT_SCORING_WEIGHTS,
     create_scoring_profile_version,
     enqueue_completion_analysis_run,
@@ -8,9 +9,11 @@ from app.services.auction_analysis import (
     get_auction_analysis_leaderboard,
     get_complete_auction_analysis,
     get_franchise_analysis_detail,
+    is_v2_scoring_profile,
     notify_analysis_worker,
     process_pending_analysis_runs,
     request_room_analysis_retry,
+    resolve_scoring_profile,
     set_analysis_wakeup_callback,
     validate_scoring_weights,
 )
@@ -82,6 +85,7 @@ from app.services.squad_reports import (
 
 __all__ = [
     "DEFAULT_SCORING_PROFILE_NAME",
+    "DEFAULT_SCORING_PROFILE_V2_NAME",
     "DEFAULT_SCORING_WEIGHTS",
     "DEFAULT_SIMULATION_BID_INCREMENT_CONFIG",
     "GeminiAnalysisResult",
@@ -121,6 +125,7 @@ __all__ = [
     "get_franchise_squad",
     "get_franchise_squad_report",
     "get_franchise_squad_summary",
+    "is_v2_scoring_profile",
     "lock_room_retentions",
     "notify_analysis_worker",
     "open_auction_lot",
@@ -136,6 +141,7 @@ __all__ = [
     "render_franchise_purse_pdf",
     "render_franchise_squad_pdf",
     "request_room_analysis_retry",
+    "resolve_scoring_profile",
     "resolve_room_bid_increment_config",
     "sanitize_csv_cell",
     "set_analysis_wakeup_callback",

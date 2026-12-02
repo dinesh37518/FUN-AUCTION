@@ -54,6 +54,10 @@ from app.services.squad_reports import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_SCORING_PROFILE_NAME = "default_balanced_ipl_v1"
+DEFAULT_SCORING_PROFILE_V2_NAME = "default_balanced_ipl_v2"
+V1_SCORING_PROFILE_ID = uuid.UUID("66000000-0000-4000-8000-000000000001")
+V2_SCORING_PROFILE_ID = uuid.UUID("66000000-0000-4000-8000-000000000002")
+
 DEFAULT_SCORING_WEIGHTS: dict[str, int] = {
     "squad_composition": 20,
     "batting_strength": 15,
@@ -83,6 +87,17 @@ TIE_BREAKER_POLICY = (
 _QUANT_2 = Decimal("0.01")
 _QUANT_4 = Decimal("0.0001")
 _NEUTRAL_STATS_FACTOR = Decimal("0.70")
+_V2_NEUTRAL_STATS_FACTOR = Decimal("0.55")
+_V2_UNKNOWN_BAT_UNIT = Decimal("0.30")
+_V2_UNKNOWN_BOWL_UNIT = Decimal("0.30")
+_V2_UNKNOWN_AR_UNIT = Decimal("0.25")
+_V2_UNKNOWN_AR_CAP = Decimal("1.50")
+_V2_UNKNOWN_BUCKET_FACTOR = Decimal("0.35")
+
+
+def is_v2_scoring_profile(*, profile_name: str, profile_version: int) -> bool:
+    """Return True if the pinned scoring profile requires the Phase 6.8 V2 evaluator."""
+    return profile_name == DEFAULT_SCORING_PROFILE_V2_NAME or int(profile_version) >= 2
 
 _analysis_wakeup_callback: Callable[[], None] | None = None
 
@@ -138,7 +153,7 @@ def validate_scoring_weights(weights: dict[str, int]) -> dict[str, int]:
 
 
 def ensure_default_scoring_profile(db: Session) -> AuctionScoringProfile:
-    """Fetch active scoring profile or create the default 100-point v1 profile."""
+    """Fetch active scoring profile (V2 default for new rooms) while keeping V1 immutable."""
     active = db.scalar(
         select(AuctionScoringProfile).where(AuctionScoringProfile.active.is_(True))
     )
@@ -152,22 +167,69 @@ def ensure_default_scoring_profile(db: Session) -> AuctionScoringProfile:
             AuctionScoringProfile.version == 1,
         )
     )
-    if existing_v1 is not None:
-        existing_v1.active = True
+    if existing_v1 is None:
+        existing_v1 = AuctionScoringProfile(
+            id=V1_SCORING_PROFILE_ID,
+            profile_name=DEFAULT_SCORING_PROFILE_NAME,
+            version=1,
+            scoring_weights=dict(DEFAULT_SCORING_WEIGHTS),
+            active=False,
+            description="Default versioned IPL Auction Arena scoring weights totaling 100 points.",
+        )
+        db.add(existing_v1)
         db.flush()
-        return existing_v1
 
-    profile = AuctionScoringProfile(
-        id=uuid.UUID("66000000-0000-4000-8000-000000000001"),
-        profile_name=DEFAULT_SCORING_PROFILE_NAME,
-        version=1,
+    existing_v2 = db.scalar(
+        select(AuctionScoringProfile).where(
+            AuctionScoringProfile.profile_name == DEFAULT_SCORING_PROFILE_V2_NAME,
+            AuctionScoringProfile.version == 2,
+        )
+    )
+    if existing_v2 is not None:
+        existing_v2.active = True
+        db.flush()
+        return existing_v2
+
+    profile_v2 = AuctionScoringProfile(
+        id=V2_SCORING_PROFILE_ID,
+        profile_name=DEFAULT_SCORING_PROFILE_V2_NAME,
+        version=2,
         scoring_weights=dict(DEFAULT_SCORING_WEIGHTS),
         active=True,
-        description="Default versioned IPL Auction Arena scoring weights totaling 100 points.",
+        description=(
+            "Calibrated Phase 6.8 IPL scoring profile with 0.55 stats prior, "
+            "conservative 0.30 unknown-role allocation, explicit evidence disclosures, "
+            "and empty-squad AI short-circuit."
+        ),
     )
-    db.add(profile)
+    db.add(profile_v2)
     db.flush()
-    return profile
+    return profile_v2
+
+
+def resolve_scoring_profile(
+    db: Session,
+    *,
+    profile_name: str | None = None,
+    profile_version: int | None = None,
+) -> AuctionScoringProfile:
+    """Resolve an explicit scoring profile by name/version, or fall back to active default."""
+    if not profile_name and profile_version is None:
+        return ensure_default_scoring_profile(db)
+
+    ensure_default_scoring_profile(db)
+    stmt = select(AuctionScoringProfile)
+    if profile_name:
+        stmt = stmt.where(AuctionScoringProfile.profile_name == profile_name.strip())
+    if profile_version is not None:
+        stmt = stmt.where(AuctionScoringProfile.version == int(profile_version))
+    resolved = db.scalar(stmt.order_by(AuctionScoringProfile.version.desc()))
+    if resolved is None:
+        raise RuleNotFoundError(
+            f"Scoring profile '{profile_name or '*'}' (version={profile_version or 'latest'}) not found."
+        )
+    validate_scoring_weights(resolved.scoring_weights)
+    return resolved
 
 
 def create_scoring_profile_version(
@@ -234,7 +296,14 @@ def enqueue_completion_analysis_run(
     if inflight is not None:
         return inflight, None
 
-    profile = ensure_default_scoring_profile(db)
+    if room.scoring_profile_id is not None:
+        profile = db.scalar(
+            select(AuctionScoringProfile).where(AuctionScoringProfile.id == room.scoring_profile_id)
+        )
+        if profile is None:
+            profile = ensure_default_scoring_profile(db)
+    else:
+        profile = ensure_default_scoring_profile(db)
     max_ver = (
         db.scalar(
             select(func.coalesce(func.max(AuctionAnalysisRun.analysis_version), 0)).where(
@@ -283,6 +352,8 @@ def request_room_analysis_retry(
     actor_id: str,
     actor_role: str,
     force_new_version: bool = False,
+    scoring_profile_name: str | None = None,
+    scoring_profile_version: int | None = None,
 ) -> AuctionAnalysisRetryResponse:
     """Allow an authorized room controller to retry failed/incomplete AI or trigger a new immutable version."""
     room = db.scalar(
@@ -311,21 +382,46 @@ def request_room_analysis_retry(
     if inflight is not None:
         raise RuleConflictError("An auction analysis run is already in progress for this room.")
 
+    if scoring_profile_name or scoring_profile_version is not None:
+        profile = resolve_scoring_profile(
+            db,
+            profile_name=scoring_profile_name,
+            profile_version=scoring_profile_version,
+        )
+    elif room.scoring_profile_id is not None:
+        pinned = db.scalar(
+            select(AuctionScoringProfile).where(AuctionScoringProfile.id == room.scoring_profile_id)
+        )
+        profile = pinned or ensure_default_scoring_profile(db)
+    else:
+        profile = ensure_default_scoring_profile(db)
+
     latest = db.scalar(
         select(AuctionAnalysisRun)
         .where(AuctionAnalysisRun.room_config_id == room.id)
         .order_by(AuctionAnalysisRun.analysis_version.desc())
     )
-    if latest is not None and not force_new_version and latest.status == "COMPLETED" and latest.ai_overall_status == "COMPLETED":
+    switching_profile = latest is not None and latest.scoring_profile_id != profile.id
+    if (
+        latest is not None
+        and not force_new_version
+        and not switching_profile
+        and latest.status == "COMPLETED"
+        and latest.ai_overall_status == "COMPLETED"
+    ):
         raise RuleConflictError("Latest analysis version is already complete with AI insights.")
 
-    # Cooldown guard: prevent rapid repeated AI retry spam within 10 seconds.
+    # Cooldown guard: prevent rapid repeated AI retry spam within 10 seconds on the same profile.
     now = datetime.now(timezone.utc)
-    if latest is not None and (now - latest.triggered_at).total_seconds() < 10 and latest.status != "FAILED":
+    if (
+        latest is not None
+        and not switching_profile
+        and (now - latest.triggered_at).total_seconds() < 10
+        and latest.status != "FAILED"
+    ):
         if force_new_version:
             raise RuleConflictError("Please wait briefly before requesting another reanalysis version.")
 
-    profile = ensure_default_scoring_profile(db)
     next_version = (latest.analysis_version + 1) if latest is not None else 1
     run = AuctionAnalysisRun(
         room_config_id=room.id,
@@ -441,23 +537,31 @@ def _load_player_stats_aggregates(
     return out
 
 
-def _score_batting_quality(stat: _PlayerStatsAggregate) -> Decimal:
+def _score_batting_quality(
+    stat: _PlayerStatsAggregate,
+    *,
+    neutral_factor: Decimal = _NEUTRAL_STATS_FACTOR,
+) -> Decimal:
     """Compute bounded [0.45, 1.00] batting quality factor from verified season stats."""
     avg_factor = (
         _clamp_decimal((stat.batting_avg or Decimal("22")) / Decimal("38"), Decimal("0.40"), Decimal("1"))
         if stat.batting_avg is not None
-        else Decimal("0.70")
+        else neutral_factor
     )
     sr_factor = (
         _clamp_decimal((stat.strike_rate or Decimal("125")) / Decimal("148"), Decimal("0.45"), Decimal("1"))
         if stat.strike_rate is not None
-        else Decimal("0.70")
+        else neutral_factor
     )
     vol_factor = _clamp_decimal(Decimal(stat.runs) / Decimal("1200"), Decimal("0.45"), Decimal("1"))
     return _q4(avg_factor * Decimal("0.40") + sr_factor * Decimal("0.35") + vol_factor * Decimal("0.25"))
 
 
-def _score_bowling_quality(stat: _PlayerStatsAggregate) -> Decimal:
+def _score_bowling_quality(
+    stat: _PlayerStatsAggregate,
+    *,
+    neutral_factor: Decimal = _NEUTRAL_STATS_FACTOR,
+) -> Decimal:
     """Compute bounded [0.45, 1.00] bowling quality factor from verified season stats."""
     if stat.economy_rate is not None:
         # Lower economy is better: <=6.5 -> 1.00, 10.5 -> 0.45
@@ -467,7 +571,7 @@ def _score_bowling_quality(stat: _PlayerStatsAggregate) -> Decimal:
             Decimal("1.00"),
         )
     else:
-        econ_factor = Decimal("0.70")
+        econ_factor = neutral_factor
     if stat.bowling_avg is not None and stat.bowling_avg > Decimal("0"):
         bavg_factor = _clamp_decimal(
             Decimal("1.00") - ((stat.bowling_avg - Decimal("18.0")) / Decimal("34.0")),
@@ -475,9 +579,77 @@ def _score_bowling_quality(stat: _PlayerStatsAggregate) -> Decimal:
             Decimal("1.00"),
         )
     else:
-        bavg_factor = Decimal("0.70")
+        bavg_factor = neutral_factor
     wkt_factor = _clamp_decimal(Decimal(stat.wickets) / Decimal("45"), Decimal("0.45"), Decimal("1"))
     return _q4(wkt_factor * Decimal("0.40") + econ_factor * Decimal("0.35") + bavg_factor * Decimal("0.25"))
+
+
+def _compute_evidence_metrics(
+    *,
+    total_players: int,
+    verified_roles: int,
+    verified_nats: int,
+    stats_players: int,
+    min_squad_size: int,
+) -> tuple[Decimal, Decimal, Decimal, Decimal, str, bool]:
+    """Return role_cov, nat_cov, stats_cov, overall_coverage_pct, confidence_tier, evidence_sufficient."""
+    if total_players <= 0:
+        return Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0.00"), "INSUFFICIENT", False
+    role_cov = Decimal(verified_roles) / Decimal(total_players)
+    nat_cov = Decimal(verified_nats) / Decimal(total_players)
+    stats_cov = Decimal(stats_players) / Decimal(total_players)
+    overall_pct = _q2(
+        (Decimal("0.45") * role_cov + Decimal("0.35") * stats_cov + Decimal("0.20") * nat_cov)
+        * Decimal("100")
+    )
+    sparse_threshold = max(1, (int(min_squad_size) + 1) // 2)
+    if total_players < sparse_threshold or overall_pct < Decimal("35.00"):
+        return role_cov, nat_cov, stats_cov, overall_pct, "LIMITED", False
+    if overall_pct < Decimal("75.00") or total_players < int(min_squad_size):
+        sufficient = role_cov >= Decimal("0.50") and total_players >= sparse_threshold
+        return role_cov, nat_cov, stats_cov, overall_pct, "MODERATE", sufficient
+    return role_cov, nat_cov, stats_cov, overall_pct, "HIGH", True
+
+
+def _score_purse_utilization(
+    *,
+    purse_summary: Any,
+    rules: RuleProfile,
+    total_players: int,
+    empty_note: str,
+) -> tuple[Decimal, list[str], int, int, int]:
+    """Compute bounded purse efficiency ratio [0, 1] and disclosed notes."""
+    initial_purse = int(purse_summary.initial_purse_inr)
+    remaining_purse = int(purse_summary.remaining_purse_inr)
+    total_spent = int(purse_summary.total_spent_inr)
+    if initial_purse <= 0 or total_players == 0:
+        return (
+            Decimal("0") if total_players == 0 else Decimal("0.50"),
+            [empty_note],
+            initial_purse,
+            remaining_purse,
+            total_spent,
+        )
+    spent_fraction = Decimal(total_spent) / Decimal(initial_purse)
+    if spent_fraction >= Decimal("0.70"):
+        deploy_score = _clamp_decimal(Decimal("1.00") - max(Decimal("0"), spent_fraction - Decimal("0.98")) * Decimal("2"))
+    else:
+        deploy_score = _clamp_decimal(spent_fraction / Decimal("0.70"), Decimal("0.25"), Decimal("0.95"))
+    avg_cost = Decimal(total_spent) / Decimal(total_players)
+    target_avg = Decimal(initial_purse) / Decimal(max(1, rules.min_squad_size))
+    efficiency = (
+        Decimal("1.00")
+        if avg_cost <= target_avg * Decimal("1.15")
+        else _clamp_decimal(target_avg / avg_cost, Decimal("0.50"), Decimal("1.00"))
+    )
+    reconcile_factor = Decimal("1.00") if purse_summary.ledger_reconciled else Decimal("0.00")
+    ratio = (deploy_score * Decimal("0.55") + efficiency * Decimal("0.45")) * reconcile_factor
+    notes = [
+        f"Spent {total_spent:,} INR of {initial_purse:,} INR ({purse_summary.spending_percentage}%); "
+        f"remaining {remaining_purse:,} INR.",
+        "Ledger reconciled." if purse_summary.ledger_reconciled else "Ledger reconciliation failed.",
+    ]
+    return ratio, notes, initial_purse, remaining_purse, total_spent
 
 
 def _build_category_entry(
@@ -503,7 +675,88 @@ def _build_category_entry(
     }
 
 
-def _score_single_franchise(
+def _assemble_scored_franchise_result(
+    *,
+    franchise_state: SimulationFranchiseState,
+    rules: RuleProfile,
+    players: list[SquadPlayerItem],
+    composition: Any,
+    validation: Any,
+    categories: dict[str, dict[str, Any]],
+    data_coverage: dict[str, Any],
+    stats_by_player: dict[uuid.UUID, _PlayerStatsAggregate],
+    initial_purse: int,
+    remaining_purse: int,
+    total_spent: int,
+    purse_ledger_reconciled: bool,
+    scoring_profile_version: int,
+    scoring_profile_name: str,
+) -> dict[str, Any]:
+    total_players = len(players)
+    total_score = _q2(
+        sum((Decimal(cat["score_decimal"]) for cat in categories.values()), Decimal("0"))
+    )
+    total_score = _clamp_decimal(total_score, Decimal("0.00"), Decimal("100.00"))
+    core_balance = _q2(
+        Decimal(categories["squad_composition"]["score_decimal"])
+        + Decimal(categories["batting_strength"]["score_decimal"])
+        + Decimal(categories["bowling_strength"]["score_decimal"])
+        + Decimal(categories["wicketkeeper_coverage"]["score_decimal"])
+    )
+    effective_os = max(
+        int(composition.overseas_count),
+        sum(1 for p in players if p.is_overseas_in_room),
+    )
+    roster_snapshot = [
+        {
+            "player_id": str(p.player_id),
+            "full_name": p.full_name,
+            "role": p.role,
+            "acquisition_type": p.acquisition_type,
+            "acquisition_price_inr": int(p.acquisition_price_inr),
+            "is_overseas": p.is_overseas if p.is_overseas is not None else p.is_overseas_in_room,
+            "has_verified_season_stats": p.player_id in stats_by_player,
+        }
+        for p in players
+    ]
+    return {
+        "franchise_state": franchise_state,
+        "franchise_code": franchise_state.franchise.code,
+        "franchise_name": franchise_state.franchise.name,
+        "deterministic_score": total_score,
+        "rule_compliant": bool(validation.valid),
+        "core_balance": core_balance,
+        "remaining_purse_inr": remaining_purse,
+        "initial_purse_inr": initial_purse,
+        "total_spent_inr": total_spent,
+        "squad_size": total_players,
+        "overseas_count": effective_os,
+        "retained_count": int(composition.retained_count),
+        "auction_purchased_count": int(composition.auction_purchased_count),
+        "rtm_purchased_count": int(composition.rtm_purchased_count),
+        "category_scores": categories,
+        "data_coverage": data_coverage,
+        "scoring_inputs_snapshot": {
+            "scoring_profile_name": scoring_profile_name,
+            "scoring_profile_version": int(scoring_profile_version),
+            "rule_profile_id": str(rules.id),
+            "rule_profile_version": rules.version,
+            "rule_compliant": bool(validation.valid),
+            "squad_size": total_players,
+            "overseas_count": effective_os,
+            "retained_count": int(composition.retained_count),
+            "auction_purchased_count": int(composition.auction_purchased_count),
+            "rtm_purchased_count": int(composition.rtm_purchased_count),
+            "initial_purse_inr": initial_purse,
+            "remaining_purse_inr": remaining_purse,
+            "total_spent_inr": total_spent,
+            "ledger_reconciled": bool(purse_ledger_reconciled),
+            "roster": roster_snapshot,
+        },
+    }
+
+
+def _score_single_franchise_v1(
     *,
     room: SimulationRoomConfig,
     rules: RuleProfile,
@@ -515,7 +768,7 @@ def _score_single_franchise(
     weights: dict[str, int],
     stats_by_player: dict[uuid.UUID, _PlayerStatsAggregate],
 ) -> dict[str, Any]:
-    """Deterministically evaluate a franchise out of 100 using exact Decimal/int math."""
+    """Immutable V1 evaluator preserving exact Phase 6.6 historical scoring behavior."""
     total_players = len(players)
     verified_roles = total_players - int(composition.unknown_unclassified)
     verified_nats = int(composition.domestic_count) + int(composition.overseas_count)
@@ -712,27 +965,12 @@ def _score_single_franchise(
     initial_purse = int(purse_summary.initial_purse_inr)
     remaining_purse = int(purse_summary.remaining_purse_inr)
     total_spent = int(purse_summary.total_spent_inr)
-    if initial_purse <= 0 or total_players == 0:
-        purse_ratio = Decimal("0") if total_players == 0 else Decimal("0.50")
-        purse_notes = ["No completed player acquisitions against initial purse."]
-    else:
-        spent_fraction = Decimal(total_spent) / Decimal(initial_purse)
-        # Healthy deployment: ~65% to ~98% spent for compliant squads; extreme hoarding (<40%) when incomplete reduces utilization score
-        if spent_fraction >= Decimal("0.70"):
-            deploy_score = _clamp_decimal(Decimal("1.00") - max(Decimal("0"), spent_fraction - Decimal("0.98")) * Decimal("2"))
-        else:
-            deploy_score = _clamp_decimal(spent_fraction / Decimal("0.70"), Decimal("0.25"), Decimal("0.95"))
-        # Average cost efficiency per player relative to balanced cap allocation
-        avg_cost = Decimal(total_spent) / Decimal(total_players)
-        target_avg = Decimal(initial_purse) / Decimal(max(1, rules.min_squad_size))
-        efficiency = Decimal("1.00") if avg_cost <= target_avg * Decimal("1.15") else _clamp_decimal(target_avg / avg_cost, Decimal("0.50"), Decimal("1.00"))
-        reconcile_factor = Decimal("1.00") if purse_summary.ledger_reconciled else Decimal("0.00")
-        purse_ratio = (deploy_score * Decimal("0.55") + efficiency * Decimal("0.45")) * reconcile_factor
-        purse_notes = [
-            f"Spent {total_spent:,} INR of {initial_purse:,} INR ({purse_summary.spending_percentage}%); "
-            f"remaining {remaining_purse:,} INR.",
-            "Ledger reconciled." if purse_summary.ledger_reconciled else "Ledger reconciliation failed.",
-        ]
+    purse_ratio, purse_notes, initial_purse, remaining_purse, total_spent = _score_purse_utilization(
+        purse_summary=purse_summary,
+        rules=rules,
+        total_players=total_players,
+        empty_note="No completed player acquisitions against initial purse.",
+    )
 
     categories = {
         "squad_composition": _build_category_entry(
@@ -793,18 +1031,6 @@ def _score_single_franchise(
         ),
     }
 
-    total_score = _q2(
-        sum((Decimal(cat["score_decimal"]) for cat in categories.values()), Decimal("0"))
-    )
-    total_score = _clamp_decimal(total_score, Decimal("0.00"), Decimal("100.00"))
-
-    core_balance = _q2(
-        Decimal(categories["squad_composition"]["score_decimal"])
-        + Decimal(categories["batting_strength"]["score_decimal"])
-        + Decimal(categories["bowling_strength"]["score_decimal"])
-        + Decimal(categories["wicketkeeper_coverage"]["score_decimal"])
-    )
-
     data_coverage = {
         "total_players": total_players,
         "verified_roles_count": verified_roles,
@@ -815,54 +1041,436 @@ def _score_single_franchise(
         "stats_coverage_pct": str(_q2(stats_cov * Decimal("100"))),
         "limitations": limitations,
     }
+    return _assemble_scored_franchise_result(
+        franchise_state=franchise_state,
+        rules=rules,
+        players=players,
+        composition=composition,
+        validation=validation,
+        categories=categories,
+        data_coverage=data_coverage,
+        stats_by_player=stats_by_player,
+        initial_purse=initial_purse,
+        remaining_purse=remaining_purse,
+        total_spent=total_spent,
+        purse_ledger_reconciled=bool(purse_summary.ledger_reconciled),
+        scoring_profile_version=1,
+        scoring_profile_name=DEFAULT_SCORING_PROFILE_NAME,
+    )
 
-    roster_snapshot = [
-        {
-            "player_id": str(p.player_id),
-            "full_name": p.full_name,
-            "role": p.role,
-            "acquisition_type": p.acquisition_type,
-            "acquisition_price_inr": int(p.acquisition_price_inr),
-            "is_overseas": p.is_overseas if p.is_overseas is not None else p.is_overseas_in_room,
-            "has_verified_season_stats": p.player_id in stats_by_player,
-        }
-        for p in players
+
+def _score_single_franchise_v2(
+    *,
+    room: SimulationRoomConfig,
+    rules: RuleProfile,
+    franchise_state: SimulationFranchiseState,
+    players: list[SquadPlayerItem],
+    composition: Any,
+    validation: Any,
+    purse_summary: Any,
+    weights: dict[str, int],
+    stats_by_player: dict[uuid.UUID, _PlayerStatsAggregate],
+) -> dict[str, Any]:
+    """Phase 6.8 calibrated V2 evaluator with 0.55 stats prior and bounded 0.30 unknown-role allocation."""
+    total_players = len(players)
+    unknown_cnt = int(composition.unknown_unclassified)
+    verified_roles = total_players - unknown_cnt
+    verified_nats = int(composition.domestic_count) + int(composition.overseas_count)
+    stats_players = sum(1 for p in players if p.player_id in stats_by_player)
+
+    role_cov, nat_cov, stats_cov, overall_cov_pct, confidence_tier, evidence_sufficient = (
+        _compute_evidence_metrics(
+            total_players=total_players,
+            verified_roles=verified_roles,
+            verified_nats=verified_nats,
+            stats_players=stats_players,
+            min_squad_size=rules.min_squad_size,
+        )
+    )
+
+    limitations: list[str] = []
+    if total_players == 0:
+        limitations.append(
+            "Franchise acquired 0 players — insufficient auction activity for squad evaluation."
+        )
+    elif total_players < rules.min_squad_size:
+        limitations.append(
+            f"Incomplete squad ({total_players}/{rules.min_squad_size} required minimum)."
+        )
+    if composition.unverified_role_count > 0:
+        limitations.append(
+            f"Player role unverified for {composition.unverified_role_count} squad member(s); conservative 0.30 pro-rated allocation applied without fabricating roles."
+        )
+    if composition.unverified_nationality_count > 0:
+        limitations.append(
+            f"Nationality unverified for {composition.unverified_nationality_count} squad member(s); bounded overseas confidence applied."
+        )
+    missing_stats = total_players - stats_players
+    if missing_stats > 0:
+        limitations.append(
+            f"Historical season statistics unavailable for {missing_stats}/{total_players} player(s); calibrated 0.55 neutral prior used instead of zero."
+        )
+    if total_players > 0 and not evidence_sufficient:
+        limitations.append(
+            f"Overall data evidence is {confidence_tier} ({overall_cov_pct}%); compare rank alongside coverage percentages."
+        )
+
+    # 1. Squad Composition & Rule Compliance (20)
+    if total_players == 0:
+        comp_ratio = Decimal("0")
+        comp_notes = ["No players retained or purchased."]
+    else:
+        size_ratio = _clamp_decimal(Decimal(total_players) / Decimal(max(1, rules.min_squad_size)))
+        if total_players > rules.max_squad_size:
+            size_ratio = max(Decimal("0.40"), size_ratio - Decimal("0.30"))
+        verified_hits = sum(
+            [
+                1 if composition.wicketkeepers >= 1 else 0,
+                1 if composition.batters >= 3 else 0,
+                1 if composition.all_rounders >= 2 else 0,
+                1 if composition.bowlers >= 4 else 0,
+            ]
+        )
+        missing_buckets = 4 - verified_hits
+        unk_buckets = min(missing_buckets, unknown_cnt // 2) if unknown_cnt > 0 else 0
+        diversity_ratio = (
+            Decimal(verified_hits) + _V2_UNKNOWN_BUCKET_FACTOR * Decimal(unk_buckets)
+        ) / Decimal("4")
+        compliance_factor = Decimal("1.00") if validation.valid else Decimal("0.72")
+        comp_ratio = (
+            size_ratio * Decimal("0.45")
+            + diversity_ratio * Decimal("0.35")
+            + compliance_factor * Decimal("0.20")
+        )
+        if not purse_summary.ledger_reconciled:
+            comp_ratio *= Decimal("0.50")
+        comp_notes = [
+            f"Squad size {total_players} (target {rules.min_squad_size}-{rules.max_squad_size}); "
+            f"verified W:{composition.wicketkeepers} B:{composition.batters} AR:{composition.all_rounders} BW:{composition.bowlers}, unknown:{unknown_cnt}.",
+            "All rule constraints satisfied." if validation.valid else f"Validation errors: {len(validation.errors)}.",
+        ]
+
+    # 2. Batting Strength & Depth (15)
+    batting_units = (
+        Decimal(composition.batters)
+        + Decimal("0.65") * Decimal(composition.all_rounders)
+        + Decimal("0.60") * Decimal(composition.wicketkeepers)
+        + _V2_UNKNOWN_BAT_UNIT * Decimal(unknown_cnt)
+    )
+    target_batting_units = Decimal(max(6, round(rules.min_squad_size * 0.42)))
+    batting_count_ratio = _clamp_decimal(batting_units / target_batting_units)
+    batting_candidates = [
+        p for p in players if p.role in ("batter", "all_rounder", "wicket_keeper")
+    ]
+    bat_stat_scores = [
+        _score_batting_quality(stats_by_player[p.player_id], neutral_factor=_V2_NEUTRAL_STATS_FACTOR)
+        for p in batting_candidates
+        if p.player_id in stats_by_player and stats_by_player[p.player_id].runs > 0
+    ]
+    eff_bat_den = Decimal(len(batting_candidates)) + Decimal("0.50") * Decimal(unknown_cnt)
+    if total_players > 0 and eff_bat_den > Decimal("0"):
+        bat_stat_cov = _clamp_decimal(Decimal(len(bat_stat_scores)) / eff_bat_den)
+        avg_verified_bat = (
+            sum(bat_stat_scores, Decimal("0")) / Decimal(len(bat_stat_scores))
+            if bat_stat_scores
+            else _V2_NEUTRAL_STATS_FACTOR
+        )
+        bat_quality = (
+            avg_verified_bat * bat_stat_cov
+            + _V2_NEUTRAL_STATS_FACTOR * (Decimal("1") - bat_stat_cov)
+        )
+    else:
+        bat_stat_cov = Decimal("0")
+        bat_quality = Decimal("0") if total_players == 0 else _V2_NEUTRAL_STATS_FACTOR
+    bat_ratio = (
+        batting_count_ratio * (Decimal("0.65") + Decimal("0.35") * bat_quality)
+        if total_players > 0
+        else Decimal("0")
+    )
+    bat_notes = [
+        f"Verified batting pool: {composition.batters} batters, {composition.all_rounders} all-rounders, {composition.wicketkeepers} wicketkeepers"
+        + (f" (+{unknown_cnt} unverified role(s) at 0.30 conservative weight)." if unknown_cnt > 0 else "."),
+        f"Verified batting stats available for {len(bat_stat_scores)}/{len(batting_candidates)} verified batting-role players (0.55 prior for missing stats)."
+        if total_players > 0
+        else "No players acquired.",
     ]
 
-    return {
-        "franchise_state": franchise_state,
-        "franchise_code": franchise_state.franchise.code,
-        "franchise_name": franchise_state.franchise.name,
-        "deterministic_score": total_score,
-        "rule_compliant": bool(validation.valid),
-        "core_balance": core_balance,
-        "remaining_purse_inr": remaining_purse,
-        "initial_purse_inr": initial_purse,
-        "total_spent_inr": total_spent,
-        "squad_size": total_players,
-        "overseas_count": max(int(composition.overseas_count), sum(1 for p in players if p.is_overseas_in_room)),
-        "retained_count": int(composition.retained_count),
-        "auction_purchased_count": int(composition.auction_purchased_count),
-        "rtm_purchased_count": int(composition.rtm_purchased_count),
-        "category_scores": categories,
-        "data_coverage": data_coverage,
-        "scoring_inputs_snapshot": {
-            "scoring_profile_version": 1,
-            "rule_profile_id": str(rules.id),
-            "rule_profile_version": rules.version,
-            "rule_compliant": bool(validation.valid),
-            "squad_size": total_players,
-            "overseas_count": max(int(composition.overseas_count), sum(1 for p in players if p.is_overseas_in_room)),
-            "retained_count": int(composition.retained_count),
-            "auction_purchased_count": int(composition.auction_purchased_count),
-            "rtm_purchased_count": int(composition.rtm_purchased_count),
-            "initial_purse_inr": initial_purse,
-            "remaining_purse_inr": remaining_purse,
-            "total_spent_inr": total_spent,
-            "ledger_reconciled": bool(purse_summary.ledger_reconciled),
-            "roster": roster_snapshot,
-        },
+    # 3. Bowling Strength & Variety (20)
+    bowling_units = (
+        Decimal(composition.bowlers)
+        + Decimal("0.60") * Decimal(composition.all_rounders)
+        + _V2_UNKNOWN_BOWL_UNIT * Decimal(unknown_cnt)
+    )
+    target_bowling_units = Decimal(max(6, round(rules.min_squad_size * 0.40)))
+    bowling_count_ratio = _clamp_decimal(bowling_units / target_bowling_units)
+    bowling_candidates = [p for p in players if p.role in ("bowler", "all_rounder")]
+    bowl_stat_scores = [
+        _score_bowling_quality(stats_by_player[p.player_id], neutral_factor=_V2_NEUTRAL_STATS_FACTOR)
+        for p in bowling_candidates
+        if p.player_id in stats_by_player and stats_by_player[p.player_id].wickets > 0
+    ]
+    if composition.bowlers >= 4 and composition.all_rounders >= 2:
+        breadth_factor = Decimal("1.00")
+    elif composition.bowlers >= 3 or (composition.bowlers + composition.all_rounders) >= 5:
+        breadth_factor = Decimal("0.88")
+    elif unknown_cnt >= 2 and (composition.bowlers + composition.all_rounders + unknown_cnt) >= 5:
+        breadth_factor = Decimal("0.78")
+    else:
+        breadth_factor = Decimal("0.68")
+
+    eff_bowl_den = Decimal(len(bowling_candidates)) + Decimal("0.50") * Decimal(unknown_cnt)
+    if total_players > 0 and eff_bowl_den > Decimal("0"):
+        bowl_stat_cov = _clamp_decimal(Decimal(len(bowl_stat_scores)) / eff_bowl_den)
+        avg_verified_bowl = (
+            sum(bowl_stat_scores, Decimal("0")) / Decimal(len(bowl_stat_scores))
+            if bowl_stat_scores
+            else _V2_NEUTRAL_STATS_FACTOR
+        )
+        bowl_quality = (
+            avg_verified_bowl * bowl_stat_cov
+            + _V2_NEUTRAL_STATS_FACTOR * (Decimal("1") - bowl_stat_cov)
+        )
+    else:
+        bowl_stat_cov = Decimal("0")
+        bowl_quality = Decimal("0") if total_players == 0 else _V2_NEUTRAL_STATS_FACTOR
+    bowl_ratio = (
+        bowling_count_ratio
+        * (Decimal("0.60") + Decimal("0.20") * breadth_factor + Decimal("0.20") * bowl_quality)
+        if total_players > 0
+        else Decimal("0")
+    )
+    bowl_notes = [
+        f"Verified bowling pool: {composition.bowlers} specialist bowlers, {composition.all_rounders} all-rounders"
+        + (f" (+{unknown_cnt} unverified role(s) at 0.30 conservative weight)." if unknown_cnt > 0 else "."),
+        f"Verified bowling stats for {len(bowl_stat_scores)}/{len(bowling_candidates)} verified bowling-role players (0.55 prior for missing stats)."
+        if total_players > 0
+        else "No players acquired.",
+    ]
+
+    # 4. All-Rounder Balance (10)
+    ar_players = [p for p in players if p.role == "all_rounder"]
+    ar_with_stats = [p for p in ar_players if p.player_id in stats_by_player]
+    ar_cov = (
+        Decimal(len(ar_with_stats)) / Decimal(len(ar_players))
+        if ar_players
+        else Decimal("1" if (total_players > 0 and unknown_cnt == 0) else "0")
+    )
+    if total_players == 0:
+        ar_count_ratio = Decimal("0")
+        ar_notes = ["No players acquired to evaluate all-rounder balance."]
+    else:
+        unk_ar = min(_V2_UNKNOWN_AR_CAP, _V2_UNKNOWN_AR_UNIT * Decimal(unknown_cnt))
+        max_capped_eff = Decimal("3.00") if composition.all_rounders >= 3 else Decimal("2.50")
+        ar_eff = min(max_capped_eff, Decimal(composition.all_rounders) + unk_ar)
+        ar_count_ratio = _clamp_decimal(ar_eff / Decimal("3"))
+        ar_notes = [f"Verified all-rounders: {len(ar_players)} (benchmark target >= 3)."]
+        if unknown_cnt > 0:
+            ar_notes.append(
+                f"Capped conservative AR allowance (+{unk_ar}) applied for {unknown_cnt} unverified-role player(s)."
+            )
+
+    # 5. Wicketkeeper Availability (5)
+    wk_count = int(composition.wicketkeepers)
+    if total_players == 0:
+        wk_ratio = Decimal("0")
+        wk_notes = ["No players acquired to evaluate wicketkeeping coverage."]
+    elif wk_count >= 2:
+        wk_ratio = Decimal("1.00")
+        wk_notes = [f"Strong wicketkeeping coverage ({wk_count} verified wicketkeepers)."]
+    elif wk_count == 1:
+        wk_ratio = Decimal("0.85")
+        wk_notes = ["Primary wicketkeeper secured (1 verified wicketkeeper)."]
+    elif unknown_cnt > 0:
+        wk_ratio = min(Decimal("0.45"), Decimal("0.25") + Decimal("0.05") * Decimal(unknown_cnt))
+        wk_notes = [
+            f"No verified wicketkeeper; capped uncertainty allowance ({wk_ratio}) across {unknown_cnt} unverified-role player(s)."
+        ]
+    else:
+        wk_ratio = Decimal("0.00")
+        wk_notes = ["No verified wicketkeeper in squad."]
+
+    # 6. Overseas Player Balance (10)
+    effective_os = max(int(composition.overseas_count), sum(1 for p in players if p.is_overseas_in_room))
+    if total_players == 0:
+        os_ratio = Decimal("0")
+        os_notes = ["No players acquired to evaluate overseas balance."]
+    elif effective_os > rules.max_overseas_players:
+        os_ratio = Decimal("0.25")
+        os_notes = [f"Exceeds overseas cap ({effective_os}/{rules.max_overseas_players})."]
+    else:
+        min_dom_needed = max(0, rules.playing_xi_size - rules.max_overseas_in_xi)
+        dom_pool = int(composition.domestic_count) + int(composition.unverified_nationality_count)
+        xi_feasible = dom_pool >= min_dom_needed if total_players >= rules.playing_xi_size else True
+        ideal_os = max(1, min(rules.max_overseas_players, max(4, rules.max_overseas_in_xi + 2)))
+        os_util = _clamp_decimal(Decimal(effective_os) / Decimal(ideal_os)) if effective_os > 0 else Decimal("0.55")
+        nat_uncertainty = Decimal("0.80") + Decimal("0.20") * nat_cov
+        os_ratio = os_util * (Decimal("1.00") if xi_feasible else Decimal("0.65")) * nat_uncertainty
+        os_notes = [
+            f"Overseas slots used: {effective_os}/{rules.max_overseas_players} (XI cap {rules.max_overseas_in_xi}).",
+            f"Verified domestic: {composition.domestic_count}, unverified nationality: {composition.unverified_nationality_count}.",
+        ]
+
+    # 7. Squad Depth & Role Coverage (10)
+    if total_players == 0:
+        depth_ratio = Decimal("0")
+        depth_notes = ["Zero players acquired."]
+    else:
+        xi_fill = _clamp_decimal(Decimal(total_players) / Decimal(rules.playing_xi_size))
+        bench_target = max(1, rules.min_squad_size - rules.playing_xi_size)
+        bench_fill = _clamp_decimal(
+            Decimal(max(0, total_players - rules.playing_xi_size)) / Decimal(bench_target)
+        )
+        verified_cats = sum(
+            1
+            for cnt in (
+                composition.wicketkeepers,
+                composition.batters,
+                composition.all_rounders,
+                composition.bowlers,
+            )
+            if cnt >= 1
+        )
+        unk_cats = min(4 - verified_cats, unknown_cnt // 2) if unknown_cnt > 0 else 0
+        specialist_roles_filled = (
+            Decimal(verified_cats) + _V2_UNKNOWN_BUCKET_FACTOR * Decimal(unk_cats)
+        ) / Decimal("4")
+        depth_ratio = (
+            xi_fill * Decimal("0.45")
+            + bench_fill * Decimal("0.30")
+            + specialist_roles_filled * Decimal("0.25")
+        )
+        depth_notes = [
+            f"XI readiness {min(total_players, rules.playing_xi_size)}/{rules.playing_xi_size}; "
+            f"reserve bench {max(0, total_players - rules.playing_xi_size)} slot(s)."
+        ]
+
+    # 8. Purse Utilization & Auction Efficiency (10)
+    purse_ratio, purse_notes, initial_purse, remaining_purse, total_spent = _score_purse_utilization(
+        purse_summary=purse_summary,
+        rules=rules,
+        total_players=total_players,
+        empty_note="Franchise acquired 0 players; full purse retained without roster deployment.",
+    )
+
+    categories = {
+        "squad_composition": _build_category_entry(
+            "squad_composition",
+            ratio=comp_ratio,
+            max_weight=weights["squad_composition"],
+            coverage_ratio=role_cov,
+            notes=comp_notes,
+        ),
+        "batting_strength": _build_category_entry(
+            "batting_strength",
+            ratio=bat_ratio,
+            max_weight=weights["batting_strength"],
+            coverage_ratio=(role_cov * Decimal("0.50") + (bat_stat_cov if total_players > 0 else Decimal("0")) * Decimal("0.50")),
+            notes=bat_notes,
+        ),
+        "bowling_strength": _build_category_entry(
+            "bowling_strength",
+            ratio=bowl_ratio,
+            max_weight=weights["bowling_strength"],
+            coverage_ratio=(role_cov * Decimal("0.50") + (bowl_stat_cov if total_players > 0 else Decimal("0")) * Decimal("0.50")),
+            notes=bowl_notes,
+        ),
+        "all_rounder_balance": _build_category_entry(
+            "all_rounder_balance",
+            ratio=ar_count_ratio,
+            max_weight=weights["all_rounder_balance"],
+            coverage_ratio=(role_cov * Decimal("0.60") + ar_cov * Decimal("0.40")),
+            notes=ar_notes,
+        ),
+        "wicketkeeper_coverage": _build_category_entry(
+            "wicketkeeper_coverage",
+            ratio=wk_ratio,
+            max_weight=weights["wicketkeeper_coverage"],
+            coverage_ratio=role_cov,
+            notes=wk_notes,
+        ),
+        "overseas_balance": _build_category_entry(
+            "overseas_balance",
+            ratio=os_ratio,
+            max_weight=weights["overseas_balance"],
+            coverage_ratio=nat_cov,
+            notes=os_notes,
+        ),
+        "squad_depth": _build_category_entry(
+            "squad_depth",
+            ratio=depth_ratio,
+            max_weight=weights["squad_depth"],
+            coverage_ratio=role_cov,
+            notes=depth_notes,
+        ),
+        "purse_utilization": _build_category_entry(
+            "purse_utilization",
+            ratio=purse_ratio,
+            max_weight=weights["purse_utilization"],
+            coverage_ratio=Decimal("1.00") if purse_summary.ledger_reconciled else Decimal("0.00"),
+            notes=purse_notes,
+        ),
     }
+
+    data_coverage = {
+        "total_players": total_players,
+        "verified_roles_count": verified_roles,
+        "verified_nationalities_count": verified_nats,
+        "players_with_season_stats_count": stats_players,
+        "role_coverage_pct": str(_q2(role_cov * Decimal("100"))),
+        "nationality_coverage_pct": str(_q2(nat_cov * Decimal("100"))),
+        "stats_coverage_pct": str(_q2(stats_cov * Decimal("100"))),
+        "overall_coverage_pct": str(overall_cov_pct),
+        "confidence_tier": confidence_tier,
+        "evidence_sufficient": bool(evidence_sufficient),
+        "limitations": limitations,
+    }
+    return _assemble_scored_franchise_result(
+        franchise_state=franchise_state,
+        rules=rules,
+        players=players,
+        composition=composition,
+        validation=validation,
+        categories=categories,
+        data_coverage=data_coverage,
+        stats_by_player=stats_by_player,
+        initial_purse=initial_purse,
+        remaining_purse=remaining_purse,
+        total_spent=total_spent,
+        purse_ledger_reconciled=bool(purse_summary.ledger_reconciled),
+        scoring_profile_version=2,
+        scoring_profile_name=DEFAULT_SCORING_PROFILE_V2_NAME,
+    )
+
+
+def _score_single_franchise(
+    *,
+    room: SimulationRoomConfig,
+    rules: RuleProfile,
+    franchise_state: SimulationFranchiseState,
+    players: list[SquadPlayerItem],
+    composition: Any,
+    validation: Any,
+    purse_summary: Any,
+    weights: dict[str, int],
+    stats_by_player: dict[uuid.UUID, _PlayerStatsAggregate],
+    profile_name: str = DEFAULT_SCORING_PROFILE_NAME,
+    profile_version: int = 1,
+) -> dict[str, Any]:
+    """Dispatch deterministic franchise scoring cleanly by scoring profile version."""
+    kwargs = dict(
+        room=room,
+        rules=rules,
+        franchise_state=franchise_state,
+        players=players,
+        composition=composition,
+        validation=validation,
+        purse_summary=purse_summary,
+        weights=weights,
+        stats_by_player=stats_by_player,
+    )
+    if is_v2_scoring_profile(profile_name=profile_name, profile_version=profile_version):
+        return _score_single_franchise_v2(**kwargs)
+    return _score_single_franchise_v1(**kwargs)
 
 
 def _assign_deterministic_ranks(scored_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -911,6 +1519,46 @@ def _assign_deterministic_ranks(scored_rows: list[dict[str, Any]]) -> list[dict[
     return ordered
 
 
+def _build_empty_squad_deterministic_ai_payload(
+    *,
+    franchise_code: str,
+    franchise_name: str,
+    final_rank: int,
+    is_tied: bool,
+    remaining_purse_inr: int,
+) -> GeminiFranchiseAnalysisOutput:
+    """Synthesize a transparent deterministic dossier for 0-player squads without external AI quota."""
+    rank_label = f"#{final_rank} (Tied)" if is_tied else f"#{final_rank}"
+    return GeminiFranchiseAnalysisOutput(
+        overall_assessment=(
+            f"{franchise_name} ({franchise_code}) finished the auction with 0 acquired players, "
+            f"resulting in a deterministic 0.00 / 100 evaluation and rank {rank_label}."
+        ),
+        key_strengths=[
+            f"Full initial purse preserved ({remaining_purse_inr:,} INR remaining cleanly reconciled)."
+        ],
+        key_weaknesses=[
+            "No players retained or purchased in the completed auction room.",
+            "Fails minimum squad size and specialist role requirements due to zero acquisitions.",
+        ],
+        batting_assessment="Insufficient data: 0 batters, all-rounders, or wicketkeepers acquired.",
+        bowling_assessment="Insufficient data: 0 bowlers or all-rounders acquired.",
+        squad_balance_assessment="Empty roster cannot satisfy legal XI or reserve balance constraints.",
+        auction_strategy_assessment=(
+            "Inactive or abbreviated participation left all bidding slots unfilled before room completion."
+        ),
+        purse_utilization_assessment=(
+            f"Zero capital deployed ({remaining_purse_inr:,} INR remaining unused across the cap)."
+        ),
+        improvement_recommendations=[
+            "Retain core specialists or secure primary bidding targets early to avoid an empty squad.",
+        ],
+        ranking_explanation=(
+            f"Placed at rank {rank_label} with 0.00 / 100 strictly by deterministic competition rules for zero-player rosters."
+        ),
+    )
+
+
 def execute_analysis_run(
     db: Session,
     run_id: uuid.UUID,
@@ -939,6 +1587,12 @@ def execute_analysis_run(
     room_config_id_val = room.id
     mode_code = room.mode.code
     mode_display_name = room.mode.display_name
+    scoring_profile_name = run.scoring_profile.profile_name
+    scoring_profile_version = int(run.scoring_profile_version)
+    is_v2_run = is_v2_scoring_profile(
+        profile_name=scoring_profile_name,
+        profile_version=scoring_profile_version,
+    )
     rule_summary = {
         "min_squad_size": room.rule_profile.min_squad_size,
         "max_squad_size": room.rule_profile.max_squad_size,
@@ -1004,6 +1658,8 @@ def execute_analysis_run(
                     purse_summary=purse_sum,
                     weights=weights,
                     stats_by_player=stats_by_player,
+                    profile_name=scoring_profile_name,
+                    profile_version=scoring_profile_version,
                 )
                 for fs, players, comp, val, purse_sum in assembled_by_state
             ]
@@ -1078,6 +1734,19 @@ def execute_analysis_run(
         if row.ai_status == "COMPLETED" and row.ai_analysis_json is not None:
             continue
         snap = row.scoring_inputs_snapshot
+        if is_v2_run and int(snap.get("squad_size", 0)) == 0:
+            empty_ai = _build_empty_squad_deterministic_ai_payload(
+                franchise_code=row.franchise.code,
+                franchise_name=row.franchise.name,
+                final_rank=row.final_rank,
+                is_tied=row.is_tied,
+                remaining_purse_inr=int(snap.get("remaining_purse_inr", 0)),
+            )
+            row.ai_status = "COMPLETED"
+            row.ai_model = "deterministic-empty-squad-v2"
+            row.ai_error = None
+            row.ai_analysis_json = empty_ai.model_dump()
+            continue
         prompt_payload = build_sanitized_gemini_prompt_payload(
             mode_code=mode_code,
             mode_display_name=mode_display_name,
@@ -1098,6 +1767,12 @@ def execute_analysis_run(
             data_coverage=row.data_coverage,
             roster_summary=list(snap.get("roster") or []),
             peer_leaderboard=peer_standings,
+            scoring_context={
+                "scoring_profile_name": scoring_profile_name,
+                "scoring_profile_version": scoring_profile_version,
+            }
+            if is_v2_run
+            else None,
         )
         pending_ai_items.append((row.id, prompt_payload))
 
@@ -1279,14 +1954,33 @@ def _serialize_franchise_entry(row: AuctionFranchiseAnalysis) -> AnalysisLeaderb
             notes=list(raw.get("notes") or []),
         )
     cov_raw = row.data_coverage
+    total_p = int(cov_raw.get("total_players", 0))
+    v_roles = int(cov_raw.get("verified_roles_count", 0))
+    v_nats = int(cov_raw.get("verified_nationalities_count", 0))
+    s_players = int(cov_raw.get("players_with_season_stats_count", 0))
+    if "overall_coverage_pct" in cov_raw and "confidence_tier" in cov_raw and "evidence_sufficient" in cov_raw:
+        overall_pct = Decimal(str(cov_raw["overall_coverage_pct"]))
+        conf_tier = str(cov_raw["confidence_tier"])
+        ev_sufficient = bool(cov_raw["evidence_sufficient"])
+    else:
+        _, _, _, overall_pct, conf_tier, ev_sufficient = _compute_evidence_metrics(
+            total_players=total_p,
+            verified_roles=v_roles,
+            verified_nats=v_nats,
+            stats_players=s_players,
+            min_squad_size=18,
+        )
     coverage = DataCoverageSummaryRead(
-        total_players=int(cov_raw.get("total_players", 0)),
-        verified_roles_count=int(cov_raw.get("verified_roles_count", 0)),
-        verified_nationalities_count=int(cov_raw.get("verified_nationalities_count", 0)),
-        players_with_season_stats_count=int(cov_raw.get("players_with_season_stats_count", 0)),
+        total_players=total_p,
+        verified_roles_count=v_roles,
+        verified_nationalities_count=v_nats,
+        players_with_season_stats_count=s_players,
         role_coverage_pct=Decimal(str(cov_raw.get("role_coverage_pct", "0.00"))),
         nationality_coverage_pct=Decimal(str(cov_raw.get("nationality_coverage_pct", "0.00"))),
         stats_coverage_pct=Decimal(str(cov_raw.get("stats_coverage_pct", "0.00"))),
+        overall_coverage_pct=overall_pct,
+        confidence_tier=conf_tier,
+        evidence_sufficient=ev_sufficient,
         limitations=list(cov_raw.get("limitations") or []),
     )
     ai_payload = (

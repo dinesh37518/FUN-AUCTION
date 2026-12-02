@@ -59,6 +59,7 @@ def build_sanitized_gemini_prompt_payload(
     data_coverage: dict[str, Any],
     roster_summary: list[dict[str, Any]],
     peer_leaderboard: list[dict[str, Any]],
+    scoring_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble minimal, non-PII, prompt-injection-isolated data for Gemini analysis."""
     sanitized_roster = [
@@ -72,7 +73,7 @@ def build_sanitized_gemini_prompt_payload(
         }
         for item in roster_summary[:35]
     ]
-    return {
+    payload: dict[str, Any] = {
         "auction_context": {
             "mode_code": _sanitize_untrusted_text(mode_code, 32),
             "mode_display_name": _sanitize_untrusted_text(mode_display_name, 64),
@@ -99,6 +100,9 @@ def build_sanitized_gemini_prompt_payload(
         },
         "peer_standings": peer_leaderboard,
     }
+    if scoring_context:
+        payload["scoring_context"] = scoring_context
+    return payload
 
 
 def _classify_gemini_error(exc: Exception) -> str:
