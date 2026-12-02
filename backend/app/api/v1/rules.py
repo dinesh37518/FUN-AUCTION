@@ -261,6 +261,8 @@ def create_simulation_room(
             bid_reset_seconds=payload.bid_reset_seconds,
             bid_increment_config=payload.bid_increment_config,
             franchise_assignments=payload.franchise_assignments,
+            scoring_profile_name=payload.scoring_profile_name,
+            scoring_profile_version=payload.scoring_profile_version,
         )
         return SimulationRoomRead.model_validate(room)
     except RuleEngineError as exc:

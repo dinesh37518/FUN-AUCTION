@@ -289,6 +289,8 @@ class SimulationRoomCreate(BaseModel):
     bid_reset_seconds: int = 10
     bid_increment_config: dict[str, Any] | None = None
     franchise_assignments: dict[str, str] | None = None
+    scoring_profile_name: str | None = None
+    scoring_profile_version: int | None = None
 
 
 class RetentionChoiceCreate(BaseModel):
@@ -344,6 +346,7 @@ class SimulationRoomRead(BaseModel):
     name: str
     mode_id: uuid.UUID
     rule_profile_id: uuid.UUID
+    scoring_profile_id: uuid.UUID | None = None
     status: str
     is_private: bool
     strict_completion_checks: bool
@@ -1083,6 +1086,9 @@ class DataCoverageSummaryRead(BaseModel):
     role_coverage_pct: Decimal
     nationality_coverage_pct: Decimal
     stats_coverage_pct: Decimal
+    overall_coverage_pct: Decimal = Decimal("0.00")
+    confidence_tier: str = "LIMITED"
+    evidence_sufficient: bool = False
     limitations: list[str] = []
 
 

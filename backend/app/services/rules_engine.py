@@ -293,6 +293,8 @@ def create_simulation_room_config(
     bid_reset_seconds: int = 10,
     bid_increment_config: dict | None = None,
     franchise_assignments: dict[str, str] | None = None,
+    scoring_profile_name: str | None = None,
+    scoring_profile_version: int | None = None,
 ) -> SimulationRoomConfig:
     """Bind a mode and rule profile version to a simulation room and credit initial franchise purses."""
     normalized_code = room_code.strip().upper()
@@ -320,6 +322,14 @@ def create_simulation_room_config(
     if rule_profile.status == "archived":
         raise RuleEngineError("Archived rule profile cannot be selected for a new room.")
 
+    from app.services.auction_analysis import resolve_scoring_profile
+
+    scoring_profile = resolve_scoring_profile(
+        db,
+        profile_name=scoring_profile_name,
+        profile_version=scoring_profile_version,
+    )
+
     mode_franchises = db.scalars(
         select(AuctionModeFranchise)
         .options(joinedload(AuctionModeFranchise.franchise))
@@ -344,6 +354,7 @@ def create_simulation_room_config(
         name=name.strip(),
         mode_id=mode.id,
         rule_profile_id=rule_profile.id,
+        scoring_profile_id=scoring_profile.id,
         status="DRAFT",
         controller_id=norm_controller,
         is_private=is_private,

@@ -89,6 +89,8 @@ def get_franchise_analysis_endpoint(
 def retry_auction_analysis_endpoint(
     room_id: uuid.UUID,
     force_new_version: bool = Query(default=False),
+    scoring_profile_name: str | None = Query(default=None),
+    scoring_profile_version: int | None = Query(default=None, ge=1),
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AuctionAnalysisRetryResponse:
@@ -99,6 +101,8 @@ def retry_auction_analysis_endpoint(
             actor_id=current_user.user_id,
             actor_role="controller",
             force_new_version=force_new_version,
+            scoring_profile_name=scoring_profile_name,
+            scoring_profile_version=scoring_profile_version,
         )
     except RuleEngineError as exc:
         raise _handle_rule_error(exc) from exc
