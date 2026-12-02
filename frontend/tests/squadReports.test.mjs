@@ -1614,3 +1614,136 @@ test("Phase 6.6 AI Auction Analysis UI, leaderboard, ties, states, comparison & 
   assert.equal(describeAiStatusBadge("PENDING").label, "Deterministic Ready · AI Pending");
   assert.equal(describeAiStatusBadge("UNAVAILABLE").label, "Deterministic Ready · AI Unavailable");
 });
+
+test("Phase 6.8 Scoring V2 UI renders profile identification, overall/role/stats/nat coverage, and insufficient evidence notice", async () => {
+  const { selectedRoom } = buildSamplePayloads();
+  const completedRoom = { ...selectedRoom, status: "COMPLETED" };
+  const makeCats = () =>
+    Object.fromEntries(
+      CATEGORY_ORDER.map((k) => [
+        k,
+        {
+          key: k,
+          label: `Category ${k}`,
+          score: 7.5,
+          max_weight: 10,
+          coverage_ratio: 0.4,
+          confidence: "MODERATE",
+          notes: ["Coverage adjusted cleanly."],
+        },
+      ]),
+    );
+  const v2Payload = {
+    analysis_available: true,
+    mode_code: "fiery",
+    mode_display_name: "Fiery Mode",
+    rule_profile_name: "IPL 2025 Simulation",
+    rule_profile_version: 2,
+    notice: null,
+    run: {
+      id: "run-v2",
+      room_id: completedRoom.id,
+      room_code: completedRoom.room_code,
+      room_status: "COMPLETED",
+      scoring_profile_version: 2,
+      scoring_profile_name: "default_balanced_ipl_v2",
+      scoring_weights: {
+        squad_composition: 20,
+        batting_strength: 15,
+        bowling_strength: 20,
+        all_rounder_balance: 10,
+        wicketkeeper_coverage: 5,
+        overseas_balance: 10,
+        squad_depth: 10,
+        purse_utilization: 10,
+      },
+      analysis_version: 2,
+      status: "COMPLETED",
+      ai_overall_status: "COMPLETED",
+      tie_breaker_policy: "deterministic_score_desc,shared_rank_on_tie",
+      triggered_at: "2026-12-02T09:00:00Z",
+      started_at: "2026-12-02T09:00:01Z",
+      completed_at: "2026-12-02T09:00:03Z",
+      failure_reason: null,
+    },
+    leaderboard: [
+      {
+        final_rank: 1,
+        is_tied: false,
+        franchise: { id: "fr-csk", code: "CSK", name: "Chennai Super Kings", short_name: "CSK", is_custom: false, status: "active" },
+        deterministic_score: "84.20",
+        rule_compliant: false,
+        squad_size: 18,
+        overseas_count: 5,
+        retained_count: 2,
+        auction_purchased_count: 15,
+        rtm_purchased_count: 1,
+        remaining_purse_inr: 120000000,
+        total_spent_inr: 1080000000,
+        category_scores: makeCats(),
+        data_coverage: {
+          total_players: 18,
+          verified_roles_count: 12,
+          verified_nationalities_count: 10,
+          players_with_season_stats_count: 6,
+          role_coverage_pct: "66.67",
+          nationality_coverage_pct: "55.56",
+          stats_coverage_pct: "33.33",
+          overall_coverage_pct: "52.78",
+          confidence_tier: "LIMITED",
+          evidence_sufficient: false,
+          limitations: ["Player role unverified for 6 squad member(s); conservative 0.30 pro-rated allocation applied without fabricating roles."],
+        },
+        ai_status: "COMPLETED",
+        ai_model: "gemini-3.1-flash-lite",
+        ai_error: null,
+        ai_analysis: {
+          overall_assessment: "CSK assembled a competitive squad with conservative uncertainty disclosure.",
+          key_strengths: ["Strong top-order depth"],
+          key_weaknesses: ["Lower stats verification rate"],
+          batting_assessment: "Balanced scoring options.",
+          bowling_assessment: "Varied pace and spin mix.",
+          squad_balance_assessment: "Solid all-round composition.",
+          auction_strategy_assessment: "Disciplined mid-round value.",
+          purse_utilization_assessment: "90% purse deployed cleanly.",
+          improvement_recommendations: ["Prioritize verified death bowling cover."],
+          ranking_explanation: "Rank #1 by authoritative 84.20 deterministic V2 score.",
+        },
+      },
+    ],
+    analyses: [],
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(AuctionAnalysisPanel, {
+      authToken: "jwt-csk",
+      selectedRoom: completedRoom,
+      selectedFranchiseCode: "CSK",
+      viewerIdentity: { user_id: "u-csk", member_role: "participant", franchise_code: "CSK" },
+      initialState: { completeData: v2Payload, selectedFranchiseCode: "CSK" },
+    }),
+  );
+  assert.match(html, /default_balanced_ipl_v2 \(v2\)/);
+  assert.match(html, /V2 Methodology:/);
+  assert.match(html, /Data Cov: 52\.78% · Role 66\.67% · Stats 33\.33% · Nat 55\.56%/);
+  assert.match(html, /Confidence: LIMITED/);
+  assert.match(html, /Incomplete or sparse squad evidence/);
+
+  const seenRetryUrls = [];
+  await retryAuctionAnalysis({
+    apiBase: "http://api.local",
+    authToken: "t2",
+    roomId: "r2",
+    forceNewVersion: true,
+    scoringProfileName: "default_balanced_ipl_v2",
+    scoringProfileVersion: 2,
+    fetchImpl: async (url) => {
+      seenRetryUrls.push(String(url));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  assert.equal(
+    seenRetryUrls[0],
+    "http://api.local/api/v1/simulation-rooms/r2/analysis/retry?force_new_version=true&scoring_profile_name=default_balanced_ipl_v2&scoring_profile_version=2",
+  );
+});

@@ -254,6 +254,8 @@ def _create_live_room(
     player_ids: list[str],
     *,
     strict_completion: bool = False,
+    scoring_profile_name: str = "default_balanced_ipl_v1",
+    scoring_profile_version: int = 1,
 ) -> dict:
     res = client.post(
         "/api/v1/simulation-rooms",
@@ -265,6 +267,8 @@ def _create_live_room(
             "is_private": False,
             "strict_completion_checks": strict_completion,
             "timer_duration_seconds": 30,
+            "scoring_profile_name": scoring_profile_name,
+            "scoring_profile_version": scoring_profile_version,
         },
         headers=CTRL_HEADERS,
     )

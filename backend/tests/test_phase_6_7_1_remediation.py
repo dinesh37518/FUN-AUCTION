@@ -133,6 +133,8 @@ def test_db03_gemini_analysis_releases_db_connections_during_external_calls(
             "mode_code": "fiery",
             "rule_profile_id": fiery_rule_id,
             "strict_completion_checks": False,
+            "scoring_profile_name": "default_balanced_ipl_v1",
+            "scoring_profile_version": 1,
         },
         headers=ADMIN_CTRL_HEADERS,
     ).json()
@@ -195,14 +197,16 @@ def test_db03_gemini_analysis_releases_db_connections_during_external_calls(
     assert len(checked_out_during_gemini) == 10
     assert all(cnt == 0 for cnt in checked_out_during_gemini)
 
-    # Part D safeguard check: scoring profile stays v1 unchanged.
-    active_prof = db_session.scalar(
-        select(AuctionScoringProfile).where(AuctionScoringProfile.active.is_(True))
+    # V1 immutability safeguard check: default_balanced_ipl_v1 stays v1 unchanged even with V2 active.
+    v1_prof = db_session.scalar(
+        select(AuctionScoringProfile).where(
+            AuctionScoringProfile.profile_name == "default_balanced_ipl_v1",
+            AuctionScoringProfile.version == 1,
+        )
     )
-    assert active_prof is not None
-    assert active_prof.profile_name == "default_balanced_ipl_v1"
-    assert active_prof.version == 1
-    assert active_prof.scoring_weights == DEFAULT_SCORING_WEIGHTS
+    assert v1_prof is not None
+    assert v1_prof.version == 1
+    assert v1_prof.scoring_weights == DEFAULT_SCORING_WEIGHTS
 
 
 def test_sec01_sec02_sec03_security_rate_limits_and_headers(
