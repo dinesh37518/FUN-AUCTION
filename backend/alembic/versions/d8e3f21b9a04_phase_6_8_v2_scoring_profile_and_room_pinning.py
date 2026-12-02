@@ -92,13 +92,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Safely restore V1 as active default and remove room pinning + V2-only rows."""
-    op.execute(
-        f"UPDATE simulation_room_configs SET scoring_profile_id = NULL WHERE scoring_profile_id = '{V2_PROFILE_ID}';"
-    )
-    op.execute(
-        f"DELETE FROM auction_analysis_runs WHERE scoring_profile_id = '{V2_PROFILE_ID}';"
-    )
+    """Safely restore V1 as active default without deleting completed V1 or V2 analysis runs."""
     op.drop_constraint(
         op.f("fk_simulation_room_configs_scoring_profile_id_auction_scoring_profiles"),
         "simulation_room_configs",
@@ -110,5 +104,15 @@ def downgrade() -> None:
     )
     op.drop_column("simulation_room_configs", "scoring_profile_id")
 
-    op.execute(f"DELETE FROM auction_scoring_profiles WHERE id = '{V2_PROFILE_ID}';")
+    # Restore V1 active while preserving V2 scoring_profile whenever historical V2 runs exist.
+    op.execute("UPDATE auction_scoring_profiles SET active = false WHERE active = true;")
     op.execute(f"UPDATE auction_scoring_profiles SET active = true WHERE id = '{V1_PROFILE_ID}';")
+    op.execute(
+        f"""
+        DELETE FROM auction_scoring_profiles
+        WHERE id = '{V2_PROFILE_ID}'
+          AND NOT EXISTS (
+              SELECT 1 FROM auction_analysis_runs WHERE scoring_profile_id = '{V2_PROFILE_ID}'
+          );
+        """
+    )
