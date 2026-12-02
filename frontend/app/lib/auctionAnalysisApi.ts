@@ -23,6 +23,9 @@ export interface DataCoverageSummary {
   role_coverage_pct: string | number;
   nationality_coverage_pct: string | number;
   stats_coverage_pct: string | number;
+  overall_coverage_pct?: string | number;
+  confidence_tier?: "HIGH" | "MODERATE" | "LIMITED" | "INSUFFICIENT" | string;
+  evidence_sufficient?: boolean;
   limitations: string[];
 }
 
@@ -222,15 +225,25 @@ export function retryAuctionAnalysis({
   authToken,
   roomId,
   forceNewVersion = false,
+  scoringProfileName,
+  scoringProfileVersion,
   fetchImpl,
 }: {
   apiBase?: string;
   authToken: string;
   roomId: string;
   forceNewVersion?: boolean;
+  scoringProfileName?: string;
+  scoringProfileVersion?: number;
   fetchImpl?: typeof fetch;
 }): Promise<AuctionAnalysisRetryResponse> {
-  const qs = forceNewVersion ? "?force_new_version=true" : "";
+  const params = new URLSearchParams();
+  if (forceNewVersion) params.set("force_new_version", "true");
+  if (scoringProfileName) params.set("scoring_profile_name", scoringProfileName);
+  if (scoringProfileVersion !== undefined) {
+    params.set("scoring_profile_version", String(scoringProfileVersion));
+  }
+  const qs = params.toString() ? `?${params.toString()}` : "";
   return analysisRequest(
     `${apiBase}/api/v1/simulation-rooms/${encodeURIComponent(roomId)}/analysis/retry${qs}`,
     { authToken, method: "POST", fetchImpl },
@@ -268,5 +281,64 @@ export function describeAiStatusBadge(aiStatus: string): {
   return {
     label: "Deterministic Ready · AI Unavailable",
     toneClass: "border-white/20 bg-white/5 text-arena-muted",
+  };
+}
+
+export function resolveCoverageSummaryMeta(cov: DataCoverageSummary): {
+  overallPct: number;
+  tier: string;
+  evidenceSufficient: boolean;
+} {
+  const rolePct = Number(cov.role_coverage_pct) || 0;
+  const statsPct = Number(cov.stats_coverage_pct) || 0;
+  const natPct = Number(cov.nationality_coverage_pct) || 0;
+  const overallPct =
+    cov.overall_coverage_pct !== undefined && cov.overall_coverage_pct !== null
+      ? Number(cov.overall_coverage_pct) || 0
+      : cov.total_players <= 0
+        ? 0
+        : Number((0.45 * rolePct + 0.35 * statsPct + 0.2 * natPct).toFixed(2));
+  const tier = cov.confidence_tier
+    ? String(cov.confidence_tier).toUpperCase()
+    : cov.total_players <= 0
+      ? "INSUFFICIENT"
+      : overallPct >= 75
+        ? "HIGH"
+        : overallPct >= 35
+          ? "MODERATE"
+          : "LIMITED";
+  const evidenceSufficient =
+    cov.evidence_sufficient !== undefined
+      ? Boolean(cov.evidence_sufficient)
+      : cov.total_players > 0 && tier !== "LIMITED" && tier !== "INSUFFICIENT";
+  return { overallPct, tier, evidenceSufficient };
+}
+
+export function describeConfidenceTierBadge(tier: string): {
+  label: string;
+  toneClass: string;
+} {
+  const norm = String(tier || "").toUpperCase();
+  if (norm === "HIGH") {
+    return {
+      label: "Confidence: HIGH",
+      toneClass: "border-emerald-400/35 bg-emerald-500/10 text-emerald-200",
+    };
+  }
+  if (norm === "MODERATE") {
+    return {
+      label: "Confidence: MODERATE",
+      toneClass: "border-sky-400/35 bg-sky-500/10 text-sky-200",
+    };
+  }
+  if (norm === "INSUFFICIENT") {
+    return {
+      label: "Insufficient Evidence",
+      toneClass: "border-red-400/35 bg-red-500/10 text-red-200",
+    };
+  }
+  return {
+    label: "Confidence: LIMITED",
+    toneClass: "border-amber-400/35 bg-amber-500/10 text-amber-200",
   };
 }

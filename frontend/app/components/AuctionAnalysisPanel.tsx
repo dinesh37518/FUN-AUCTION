@@ -22,9 +22,11 @@ import {
   AuctionCompleteAnalysisResponse,
   CATEGORY_ORDER,
   describeAiStatusBadge,
+  describeConfidenceTierBadge,
   fetchCompleteAuctionAnalysis,
   fetchFranchiseAnalysisDetail,
   FranchiseAnalysisDetailResponse,
+  resolveCoverageSummaryMeta,
   retryAuctionAnalysis,
 } from "../lib/auctionAnalysisApi";
 import {
@@ -323,8 +325,8 @@ export default function AuctionAnalysisPanel({
                 </span>
               )}
               {run && (
-                <span className="rounded-full border border-white/15 bg-black/30 px-2.5 py-0.5">
-                  Analysis v{run.analysis_version} · Scoring Profile v{run.scoring_profile_version}
+                <span className="rounded-full border border-white/15 bg-black/30 px-2.5 py-0.5 text-white">
+                  Analysis v{run.analysis_version} · {run.scoring_profile_name} (v{run.scoring_profile_version})
                 </span>
               )}
               <span className="rounded-full border border-white/15 bg-black/30 px-2.5 py-0.5">
@@ -468,7 +470,13 @@ export default function AuctionAnalysisPanel({
                   Final Team Leaderboard
                 </h3>
                 <p className="mt-0.5 text-[11px] text-arena-muted">
-                  Authoritative 100-point deterministic evaluation · Tie policy: score → rule compliance → core balance → remaining purse → shared rank.
+                  Authoritative 100-point deterministic evaluation ({run?.scoring_profile_name ?? "default_balanced_ipl_v2"} v
+                  {run?.scoring_profile_version ?? 2}) · Tie policy: score → rule compliance → core balance → remaining purse → shared rank.
+                </p>
+                <p className="mt-1 text-[11px] text-arena-muted/90">
+                  {run && run.scoring_profile_version >= 2
+                    ? "V2 Methodology: Missing stats use a calibrated 0.55 neutral prior (never treated as zero), unverified roles receive conservative 0.30 pro-rated allocation capped below verified specialists, and evidence confidence is disclosed independently of score."
+                    : "V1 Methodology: Legacy balanced profile with 0.70 neutral baseline for missing stats; historical rankings preserved unmodified."}
                 </p>
               </div>
               <span className="text-[11px] text-arena-muted">
@@ -480,6 +488,8 @@ export default function AuctionAnalysisPanel({
               {leaderboard.map((entry) => {
                 const meta = getRankVisualMeta(entry.final_rank);
                 const aiBadge = describeAiStatusBadge(entry.ai_status);
+                const covMeta = resolveCoverageSummaryMeta(entry.data_coverage);
+                const confBadge = describeConfidenceTierBadge(covMeta.tier);
                 const isSelected = selectedEntry?.franchise.code === entry.franchise.code;
                 const isMine = assignedFranchise === entry.franchise.code;
                 return (
@@ -532,8 +542,11 @@ export default function AuctionAnalysisPanel({
                         <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${aiBadge.toneClass}`}>
                           {aiBadge.label}
                         </span>
+                        <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${confBadge.toneClass}`}>
+                          {confBadge.label}
+                        </span>
                         <span className="rounded-full border border-white/15 bg-black/30 px-2.5 py-0.5 text-[10px] text-arena-muted">
-                          Stats Cov: {formatScore(entry.data_coverage.stats_coverage_pct)}%
+                          Data Cov: {formatScore(covMeta.overallPct)}% · Role {formatScore(entry.data_coverage.role_coverage_pct)}% · Stats {formatScore(entry.data_coverage.stats_coverage_pct)}% · Nat {formatScore(entry.data_coverage.nationality_coverage_pct)}%
                         </span>
                         <div className="rounded-xl border border-arena-gold/40 bg-black/40 px-3 py-1.5 text-right">
                           <div className="text-base font-black text-arena-gold">
@@ -599,39 +612,61 @@ export default function AuctionAnalysisPanel({
                 </div>
 
                 {/* Data Coverage & Limitations */}
-                <div className="mt-4 rounded-xl border border-white/10 bg-black/30 p-4 text-xs">
-                  <div className="flex items-center gap-2 font-bold text-arena-gold">
-                    <Info className="h-4 w-4" />
-                    Data Coverage &amp; Limitations
-                  </div>
-                  <div className="mt-2 grid grid-cols-3 gap-2 text-[11px]">
-                    <div>
-                      <span className="text-arena-muted">Verified Roles</span>
-                      <div className="font-bold text-white">
-                        {formatScore(selectedEntry.data_coverage.role_coverage_pct)}%
+                {(() => {
+                  const selectedCovMeta = resolveCoverageSummaryMeta(selectedEntry.data_coverage);
+                  const selectedConfBadge = describeConfidenceTierBadge(selectedCovMeta.tier);
+                  return (
+                    <div className="mt-4 rounded-xl border border-white/10 bg-black/30 p-4 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-bold text-arena-gold">
+                          <Info className="h-4 w-4" />
+                          Data Coverage &amp; Limitations
+                        </div>
+                        <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${selectedConfBadge.toneClass}`}>
+                          {selectedConfBadge.label}
+                        </span>
                       </div>
-                    </div>
-                    <div>
-                      <span className="text-arena-muted">Nationalities</span>
-                      <div className="font-bold text-white">
-                        {formatScore(selectedEntry.data_coverage.nationality_coverage_pct)}%
+                      {!selectedCovMeta.evidenceSufficient && (
+                        <div className="mt-2.5 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-100">
+                          Incomplete or sparse squad evidence ({formatScore(selectedCovMeta.overallPct)}% overall coverage). Missing historical attributes are disclosed explicitly rather than treated as verified performance.
+                        </div>
+                      )}
+                      <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+                        <div>
+                          <span className="text-arena-muted">Overall Cov</span>
+                          <div className="font-bold text-white">
+                            {formatScore(selectedCovMeta.overallPct)}%
+                          </div>
+                        </div>
+                        <div>
+                          <span className="text-arena-muted">Verified Roles</span>
+                          <div className="font-bold text-white">
+                            {formatScore(selectedEntry.data_coverage.role_coverage_pct)}%
+                          </div>
+                        </div>
+                        <div>
+                          <span className="text-arena-muted">Nationalities</span>
+                          <div className="font-bold text-white">
+                            {formatScore(selectedEntry.data_coverage.nationality_coverage_pct)}%
+                          </div>
+                        </div>
+                        <div>
+                          <span className="text-arena-muted">Season Stats</span>
+                          <div className="font-bold text-white">
+                            {formatScore(selectedEntry.data_coverage.stats_coverage_pct)}%
+                          </div>
+                        </div>
                       </div>
+                      {selectedEntry.data_coverage.limitations.length > 0 && (
+                        <ul className="mt-2.5 list-disc space-y-1 pl-4 text-[11px] text-arena-muted">
+                          {selectedEntry.data_coverage.limitations.map((lim, idx) => (
+                            <li key={idx}>{lim}</li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
-                    <div>
-                      <span className="text-arena-muted">Season Stats</span>
-                      <div className="font-bold text-white">
-                        {formatScore(selectedEntry.data_coverage.stats_coverage_pct)}%
-                      </div>
-                    </div>
-                  </div>
-                  {selectedEntry.data_coverage.limitations.length > 0 && (
-                    <ul className="mt-2.5 list-disc space-y-1 pl-4 text-[11px] text-arena-muted">
-                      {selectedEntry.data_coverage.limitations.map((lim, idx) => (
-                        <li key={idx}>{lim}</li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
+                  );
+                })()}
               </div>
 
               {/* Detailed AI Narrative & Dossier */}
