@@ -22,6 +22,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
+    from app.models.analysis import AuctionScoringProfile
     from app.models.franchise import Franchise
     from app.models.governance import DataSource, RuleProfile
     from app.models.live_auction import (
@@ -103,6 +104,12 @@ class SimulationRoomConfig(TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    scoring_profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("auction_scoring_profiles.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
     status: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
@@ -168,6 +175,7 @@ class SimulationRoomConfig(TimestampMixin, Base):
 
     mode: Mapped["AuctionMode"] = relationship()
     rule_profile: Mapped["RuleProfile"] = relationship()
+    scoring_profile: Mapped["AuctionScoringProfile | None"] = relationship()
     franchise_states: Mapped[list["SimulationFranchiseState"]] = relationship(
         back_populates="room_config",
         cascade="all, delete-orphan",
@@ -298,6 +306,12 @@ class RetentionChoice(TimestampMixin, Base):
         UUID(as_uuid=True),
         ForeignKey("rule_profiles.id", ondelete="RESTRICT"),
         nullable=False,
+        index=True,
+    )
+    scoring_profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("auction_scoring_profiles.id", ondelete="RESTRICT"),
+        nullable=True,
         index=True,
     )
     player_id: Mapped[uuid.UUID] = mapped_column(
