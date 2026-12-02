@@ -308,12 +308,6 @@ class RetentionChoice(TimestampMixin, Base):
         nullable=False,
         index=True,
     )
-    scoring_profile_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("auction_scoring_profiles.id", ondelete="RESTRICT"),
-        nullable=True,
-        index=True,
-    )
     player_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("players.id", ondelete="RESTRICT"),
