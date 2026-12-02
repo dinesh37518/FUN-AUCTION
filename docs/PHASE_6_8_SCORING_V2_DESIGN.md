@@ -95,5 +95,8 @@ When `profile.profile_name == "default_balanced_ipl_v2"` (or `profile.version >=
   3. Insert `default_balanced_ipl_v2` (`id = 66000000-0000-4000-8000-000000000002`, `version = 2`, `active = true`).
   4. Backfill existing `simulation_room_configs` rows (`WHERE scoring_profile_id IS NULL`) to **`66000000-0000-4000-8000-000000000001` (`default_balanced_ipl_v1`)**.
   5. Leave existing `auction_analysis_runs` and `auction_franchise_analyses` untouched.
-- **Downgrade Behavior:**
-  - Delete only `v2` runs referencing `66000000-0000-4000-8000-000000000002` (cascade-cleaning `v2` franchise analysis rows while leaving all `v1` runs untouched), drop `scoring_profile_id` index/FK/column from `simulation_room_configs`, delete `default_balanced_ipl_v2`, and restore `active = true` on `default_balanced_ipl_v1`.
+- **Non-Destructive Downgrade & Recovery Behavior (`downgrade()`):**
+  - Drops index, FK constraint, and `scoring_profile_id` column from `simulation_room_configs`.
+  - Sets `default_balanced_ipl_v2` `active = false` and restores `default_balanced_ipl_v1` (`active = true`).
+  - **Preserves completed V1 and V2 records:** Only deletes the `default_balanced_ipl_v2` profile row when **zero** `auction_analysis_runs` reference it (`AND NOT EXISTS (...)`); whenever any V2 analysis run exists, the inactive V2 profile row stays intact so zero completed V1 or V2 `auction_analysis_runs` / `auction_franchise_analyses` are deleted.
+  - **Unavoidable Schema Consequence & Recovery Procedure:** Reversing to `c7b2e19a4f10` drops the room-level pin (`simulation_room_configs.scoring_profile_id`), so un-analyzed rooms fall back to the active profile (`v1`). Before any production downgrade, operators must take a custom dump (`pg_dump -U auction -d ipl_auction -F c -f pre_downgrade.dump`), verify it via `pg_restore --list`, and recover via `pg_restore` or re-applying `alembic upgrade head` if room pinning needs restoration.

@@ -711,12 +711,77 @@ def test_alembic_d8e3f21b9a04_migration_backfill_and_downgrade_roundtrip(
             ).scalar_one()
             assert active_name == DEFAULT_SCORING_PROFILE_V2_NAME
 
+        # Downgrade when no V2 runs exist cleanly removes V2 profile row & restores V1 active.
         command.downgrade(cfg, "c7b2e19a4f10")
         with engine.connect() as conn:
             active_after_down = conn.execute(
                 text("SELECT profile_name FROM auction_scoring_profiles WHERE active = true")
             ).scalar_one()
             assert active_after_down == DEFAULT_SCORING_PROFILE_NAME
+            v2_exists_empty = conn.execute(
+                text("SELECT COUNT(*) FROM auction_scoring_profiles WHERE id = :id"),
+                {"id": uuid.UUID("66000000-0000-4000-8000-000000000002")},
+            ).scalar_one()
+            assert v2_exists_empty == 0
+
+        # Upgrade back to head, persist BOTH V1 and V2 analysis runs, then downgrade -> ZERO data loss!
+        command.upgrade(cfg, "head")
+        with engine.begin() as conn:
+            v1_run_id = uuid.uuid4()
+            v2_run_id = uuid.uuid4()
+            v2_room_id = uuid.uuid4()
+            conn.execute(
+                text(
+                    "INSERT INTO simulation_room_configs (id, room_code, name, mode_id, rule_profile_id, scoring_profile_id, status) "
+                    "VALUES (:id, 'V2-MIG2', 'V2Room', :mid, :rid, :spid, 'COMPLETED')"
+                ),
+                {
+                    "id": v2_room_id,
+                    "mid": mode_id,
+                    "rid": rule_id,
+                    "spid": uuid.UUID("66000000-0000-4000-8000-000000000002"),
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO auction_analysis_runs (id, room_config_id, scoring_profile_id, scoring_profile_version, analysis_version, status, ai_overall_status, idempotency_key) "
+                    "VALUES (:id, :rcid, :spid, 1, 1, 'COMPLETED', 'COMPLETED', 'mig-v1-key')"
+                ),
+                {
+                    "id": v1_run_id,
+                    "rcid": legacy_room_id,
+                    "spid": uuid.UUID("66000000-0000-4000-8000-000000000001"),
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO auction_analysis_runs (id, room_config_id, scoring_profile_id, scoring_profile_version, analysis_version, status, ai_overall_status, idempotency_key) "
+                    "VALUES (:id, :rcid, :spid, 2, 1, 'COMPLETED', 'COMPLETED', 'mig-v2-key')"
+                ),
+                {
+                    "id": v2_run_id,
+                    "rcid": v2_room_id,
+                    "spid": uuid.UUID("66000000-0000-4000-8000-000000000002"),
+                },
+            )
+
+        command.downgrade(cfg, "c7b2e19a4f10")
+        with engine.connect() as conn:
+            preserved_runs = conn.execute(
+                text("SELECT COUNT(*) FROM auction_analysis_runs WHERE id IN (:v1id, :v2id)"),
+                {"v1id": v1_run_id, "v2id": v2_run_id},
+            ).scalar_one()
+            assert preserved_runs == 2
+            v2_active_flag = conn.execute(
+                text("SELECT active FROM auction_scoring_profiles WHERE id = :id"),
+                {"id": uuid.UUID("66000000-0000-4000-8000-000000000002")},
+            ).scalar_one()
+            assert v2_active_flag is False
+            active_restored = conn.execute(
+                text("SELECT profile_name FROM auction_scoring_profiles WHERE active = true")
+            ).scalar_one()
+            assert active_restored == DEFAULT_SCORING_PROFILE_NAME
+
         command.upgrade(cfg, "head")
     finally:
         engine.dispose()
